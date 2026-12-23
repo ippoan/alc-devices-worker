@@ -34,7 +34,12 @@ const SEARCH_PATH: &str = "-c search_path=alc_api,public";
 const PREPARE_LOCK: i64 = 1_012_682;
 
 /// 口の表 (読み取り専用のロールに SELECT だけ付ける)
-pub const TABLES: &[&str] = &["devices", "device_registration_requests"];
+pub const TABLES: &[&str] = &[
+    "devices",
+    "device_registration_requests",
+    "company_phones",
+    "company_phone_events",
+];
 
 fn migrations_dir() -> std::path::PathBuf {
     let dir = std::path::PathBuf::from(concat!(
