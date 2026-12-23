@@ -3,6 +3,7 @@
 端末の登録・管理の Worker `alc-devices` (Refs ippoan/rust-alc-api#680)。rust-alc-api の `crates/alc-devices` の
 devices (W6b) を移す先で、path・method・JSON の形・status は rust と同じ (alc-app の管理画面・AlcoholChecker 端末・
 auth-worker がそのまま使う)。口は `/api/devices/...` と `/api/internal/devices/{device_id}/pairing-tenant` (`crates/devices/src/devices.rs`)、再ペアリングの `/api/devices/re-pair`・`/api/devices/{id}/authorize-repair` (`crates/devices/src/re_pair.rs`)、FCM を送る 7 口 (`crates/devices/src/notify.rs`。送信は `fcm.rs`)。
+会社の携帯の台帳と対処の記録 (`/api/company-phones`、`crates/devices/src/company_phones.rs`) は rust に無かった口で、一覧だけ画面用、1 台ぶんの読み書きはキオスクの鍵でも届く。
 直下 = Worker (wasm 専用)、`crates/devices/` = 口・SQL。
 
 W6b は 3 段: a = 外を呼ばない口 / b = 再ペアリング (`re-pair`・`authorize-repair`。発行は auth-worker の RPC
@@ -48,6 +49,6 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   SECURITY DEFINER の関数 (`list_fcm_devices`・`list_all_callable_devices`・`list_dev_device_tenant_ids`、migration 158) だけ。
 - 再ペアリングの判定の値は rust の既定値の定数 (`re_pair::POLICY`・`WINDOW_SECS`。本番の Cloud Run は `RE_PAIR_*` を設定していなかった)。判定の「今」は DB の `now()`。
 - DB は `PgClient::tenant_tx` + `query_typed` 系だけ。名前付き prepared statement 禁止。Row を tx の外へ出さない。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 14・admin_db 6・device_db 7・re_pair_db 4・notify_db 8) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 14・admin_db 6・device_db 7・re_pair_db 4・notify_db 8・company_phones_db 4) はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-people-worker と同じ rev)。

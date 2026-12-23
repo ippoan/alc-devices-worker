@@ -26,3 +26,7 @@ path = "crates/devices/src/notify.rs"
 # FCM HTTP v1 の送信 (JWT の署名・token の交換・送信。単体テストが偽の HTTP と作った鍵で通す)
 [[files]]
 path = "crates/devices/src/fcm.rs"
+
+# 会社の携帯の台帳と対処の記録 (tests/company_phones_db.rs が実 DB で通す)
+[[files]]
+path = "crates/devices/src/company_phones.rs"

@@ -7,6 +7,7 @@
 //!   auth-worker の内部の口 (`/internal/devices/{device_id}/pairing-tenant`)
 //! - [`re_pair`] — kiosk 端末の再ペアリング (管理画面の window を開ける口と、端末の取り直しの口。発行は auth-worker の RPC) (W6b-b)
 //! - [`notify`] — FCM で端末に送る 7 口 (着信の通知・試験の送信と閉じる・OTA) (W6b-c)。送信は [`fcm`] (FCM HTTP v1)
+//! - [`company_phones`] — 会社の携帯の台帳と対処の記録 (migration 297。キオスクの鍵でも呼ぶ。rust には無かった口)
 //!
 //! **管理画面の口だけが `X-Tenant-ID` を要る** (auth-worker が付ける。無い・UUID でない → 401。
 //! `alc_core_wasm::require_tenant_header`。承認者は `X-User-ID` 等から取る)。端末の口と内部の口は rust でも
@@ -15,6 +16,7 @@
 //! 文は、テナントに依らない文 (SECURITY DEFINER の関数・USING (true) の登録の表) だけを nil のテナントの transaction で流す。
 //! ログ・エラー応答は固定の語だけ (端末の ID・コード・社員の名前・エラーの文を載せない)。
 
+pub mod company_phones;
 pub mod devices;
 pub mod fcm;
 pub mod notify;
@@ -60,6 +62,7 @@ pub fn router() -> Router<AppState> {
     let tenant = devices::tenant_router()
         .merge(re_pair::tenant_router())
         .merge(notify::tenant_router())
+        .merge(company_phones::tenant_router())
         .route_layer(middleware::from_fn(require_tenant_header));
     let api = tenant
         .merge(devices::public_router())
