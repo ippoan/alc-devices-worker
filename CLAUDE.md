@@ -20,7 +20,10 @@ access token に替えて送る。鍵の無い env (staging・local) の FCM の
 席の警報 (Refs ippoan/alc-app#1340、`notify.rs`): 開始は `seat_alarm_enabled` の携帯だけ、停止はテナントの有効で token の在る携帯すべて。
 FCM の data の欄 (`type`・`action`・`seat_id`・`label`・`at`・`delivery_id`) は AlcoholChecker との約束なので変えない。`seat-alarm-notify` は
 `X-Internal-Secret` を照合する内部の口で、呼び手は ippoan/alc-app の cf-alc-recorder だけ (auth-worker の振り分けに足さない)。
-送った記録は `seat_alarm_deliveries` (migration 303、`crates/devices/src/seat_alarm_deliveries.rs`)。**記録に失敗しても警報は送る。**
+送った記録は `seat_alarm_deliveries` (migration 303・304、`crates/devices/src/seat_alarm_deliveries.rs`)。**記録に失敗しても警報・呼び出しは送る。**
+IT点呼の呼び出しも同じ表に `kind = 'call'` で残す (`test-fcm`・`test-fcm-all` と、`fcm-notify-call` の body に `new_room_id` が在るとき)。
+行と data の `delivery_id`・`delivery_room_id` は、**`new_room_id` の部屋と同じテナントの端末だけ** (テナントは `rooms` から取る)。行は送る前に 1 回の
+INSERT で作り、結果は送り終えてから 1 回で書く (端末ごとに DB を往復しない)。一覧の `limit` は種類ごと。
 
 **呼び手は auth-worker の Service Binding だけ** (この Worker は認証しない)。例外は着信の FCM の 2 口 (`fcm-notify-call`・
 `test-fcm-all-exclude`) で、ippoan/alc-app の cf-alc-signaling が Service Binding `ALC_DEVICES` で直接呼ぶ (`X-Internal-Secret` を照合)。管理画面の口は auth-worker が付けた
@@ -55,6 +58,6 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   SECURITY DEFINER の関数 (`list_fcm_devices` (`fcm-notify-call` は body に `rooms` が無いときだけ。在ればテナントごとに引く)・`list_all_callable_devices`・`list_dev_device_tenant_ids`、migration 158) だけ。
 - 再ペアリングの判定の値は rust の既定値の定数 (`re_pair::POLICY`・`WINDOW_SECS`。本番の Cloud Run は `RE_PAIR_*` を設定していなかった)。判定の「今」は DB の `now()`。
 - DB は `PgClient::tenant_tx` + `query_typed` 系だけ。名前付き prepared statement 禁止。Row を tx の外へ出さない。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 15・admin_db 6・device_db 8・re_pair_db 4・notify_db 14・company_phones_db 4) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 15・admin_db 6・device_db 8・re_pair_db 4・notify_db 19・company_phones_db 4) はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-people-worker と同じ rev)。

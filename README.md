@@ -46,8 +46,8 @@ FCM で端末に送る口 (W6b-c、`crates/devices/src/notify.rs`):
 | `/api/devices/seat-alarm-notify` | POST | 席の警報の開始・停止 (`X-Internal-Secret`。cf-alc-recorder だけ) |
 | `/api/devices/{id}/seat-alarm-test` | POST | 管理画面から 1 台だけ席の警報を試す |
 | `/api/devices/seat-alarm-stop` | POST | 管理画面からテナントの携帯の警報を全部止める |
-| `/api/devices/seat-alarm-receipt` | PUT | 携帯からの「届いた」「止めた」(テナント・端末・行が合わなければ 404) |
-| `/api/devices/seat-alarm-deliveries` | GET | 席の警報を送った記録 (送った時刻の新しい順、`?limit=`) |
+| `/api/devices/seat-alarm-receipt` | PUT | 携帯からの「届いた」「止めた」と、呼び出しの結果 (`answered`・`answered_elsewhere`・`rejected`・`missed`・`gone`)。テナント・端末・行・種類が合わなければ 404 |
+| `/api/devices/seat-alarm-deliveries` | GET | 席の警報と IT点呼の呼び出しを送った記録 (送った時刻の新しい順、`?limit=` は種類 (`kind`) ごとの件数) |
 
 着信の設定 (`call-settings`) を保存すると、端末に `settings_changed` を送る。
 
