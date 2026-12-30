@@ -45,6 +45,19 @@ async fn device(tenant: Uuid, status: &str, token: Option<Uuid>) -> Uuid {
         .get(0)
 }
 
+/// 端末の版・Device Owner・開発端末の印 (superuser で)
+async fn version_flags(device: Uuid) -> (Option<i32>, bool, bool) {
+    let r = admin()
+        .await
+        .query_one(
+            "SELECT app_version_code, is_device_owner, is_dev_device FROM alc_api.devices WHERE id = $1",
+            &[&device],
+        )
+        .await
+        .unwrap();
+    (r.get(0), r.get(1), r.get(2))
+}
+
 /// QR 一時: 申請 → 状態 (pending・詳細なし) → 承認 → 状態 (approved・詳細と settings_token)。期限切れは expired
 #[tokio::test]
 async fn qr_temp_request_and_status() {
@@ -420,6 +433,27 @@ async fn device_reports() {
         (false, true, true)
     );
     assert_eq!(r.get::<_, Option<bool>>(9), Some(true));
+
+    // 開発端末の印は、端末の報告 (false・欄なし) では消えない。Device Owner と版は報告のとおりに変わる
+    for (code, flags) in [
+        (
+            43,
+            json!({ "is_dev_device": false, "is_device_owner": true }),
+        ),
+        (44, json!({})),
+    ] {
+        let mut body = json!({ "device_id": d, "version_code": code, "version_name": "1.4.3" });
+        body.as_object_mut()
+            .unwrap()
+            .extend(flags.as_object().unwrap().clone());
+        assert_eq!(put("/api/devices/report-version", body).await, 204);
+        assert_eq!(version_flags(d).await, (Some(code), code == 43, true));
+    }
+    // 印の無い端末は、報告が false なら無いまま
+    let plain = device(t, "active", None).await;
+    let body = json!({ "device_id": plain, "version_code": 1, "version_name": "1", "is_dev_device": false });
+    assert_eq!(put("/api/devices/report-version", body).await, 204);
+    assert_eq!(version_flags(plain).await, (Some(1), false, false));
 
     let missing = Uuid::new_v4();
     assert_eq!(

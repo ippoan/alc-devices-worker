@@ -190,9 +190,10 @@ pub mod sql {
     pub const UPDATE_WATCHDOG: &str =
         "UPDATE alc_api.devices SET watchdog_running = $3, updated_at = NOW() WHERE tenant_id = $1 AND id = $2";
 
-    /// 版の報告。$1 tenant_id / $2 device_id / $3 version_code / $4 version_name / $5 Device Owner / $6 開発端末
+    /// 版の報告。$1 tenant_id / $2 device_id / $3 version_code / $4 version_name / $5 Device Owner / $6 開発端末。
+    /// 開発端末の印は登録で付ける物なので、報告では立てるだけで消さない (アプリは登録の印を知らず false を送る)
     pub const REPORT_VERSION: &str = "UPDATE alc_api.devices \
-            SET app_version_code = $3, app_version_name = $4, is_device_owner = $5, is_dev_device = $6, \
+            SET app_version_code = $3, app_version_name = $4, is_device_owner = $5, is_dev_device = is_dev_device OR $6, \
                 app_version_reported_at = NOW(), updated_at = NOW() \
           WHERE tenant_id = $1 AND id = $2";
 }
