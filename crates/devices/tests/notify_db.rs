@@ -363,6 +363,70 @@ async fn notify_call_sends_to_callable_devices() {
     support::assert_logs_clean(&app, &[ok, ex.to_string(), t.to_string()]);
 }
 
+/// 着信の通知の `rooms`: 端末には同じテナントの部屋だけを送り、部屋の無いテナントの端末には送らない。`room_ids` は見ない
+#[tokio::test]
+async fn notify_call_rooms_stay_in_their_tenant() {
+    let (a, b, c) = (tenant().await, tenant().await, tenant().await);
+    let fcm = Arc::new(FakeFcm::default());
+    let app = app_with(Some(fcm.clone()), Some(SECRET)).await;
+    let tokens = [tok("a-"), tok("b-"), tok("c-"), tok("off-"), tok("dis-")];
+    let on = |i: usize| Dev {
+        token: Some(tokens[i].clone()),
+        ..Dev::default()
+    };
+    device(a, on(0)).await;
+    device(b, on(1)).await;
+    device(c, on(2)).await;
+    device(
+        a,
+        Dev {
+            call_enabled: false,
+            ..on(3)
+        },
+    )
+    .await;
+    device(
+        a,
+        Dev {
+            status: "disabled",
+            ..on(4)
+        },
+    )
+    .await;
+    let uri = "/api/devices/fcm-notify-call";
+    let body = json!({ "room_ids": ["old"], "rooms": [
+        { "room_id": "a1", "tenant_id": a },
+        { "room_id": "b1", "tenant_id": b },
+        { "room_id": "a2", "tenant_id": a },
+    ] });
+    let got = post(&app, uri, None, Some(SECRET), body).await;
+    // テナントで絞るので、並行するほかのテストの端末は数に入らない
+    assert_eq!(
+        (got.status, got.json()),
+        (200, json!({ "sent": 2, "skipped": 1, "errors": 0 }))
+    );
+    let sent = |i: usize| -> Vec<String> {
+        fcm.to(&tokens[i])
+            .iter()
+            .map(|d| d["room_ids"].clone())
+            .collect()
+    };
+    assert_eq!(sent(0), [r#"["a1","a2"]"#]);
+    assert_eq!(sent(1), [r#"["b1"]"#]);
+    for i in 2..5 {
+        assert!(sent(i).is_empty());
+    }
+
+    // 空の `rooms` は「送る部屋が無い」。`room_ids` へ落ちない
+    let body = json!({ "room_ids": ["old"], "rooms": [] });
+    let got = post(&app, uri, None, Some(SECRET), body).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (200, json!({ "sent": 0, "skipped": 0, "errors": 0 }))
+    );
+    assert_eq!(fcm.sent.lock().unwrap().len(), 2);
+}
+
 /// 試験の送信 (内部): 着信を受ける全端末へ。除く端末は飛ばす。結果は端末ごと (失敗は error の文)
 #[tokio::test]
 async fn test_fcm_all_exclude_reports_each_device() {

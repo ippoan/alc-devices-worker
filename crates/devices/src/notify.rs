@@ -2,7 +2,8 @@
 //! path・method・JSON の形・status は rust と同じ。送信は [`crate::fcm`] (鍵が無い = `AppState::fcm` が None のときの status も rust と同じ)。
 //!
 //! 端末・内部の口 (rust では公開。テナントのヘッダーを要らない):
-//! - `POST /devices/fcm-notify-call` — 着信の通知 (全テナントの、着信を受ける設定の端末へ。`X-Internal-Secret` を照合)
+//! - `POST /devices/fcm-notify-call` — 着信の通知 (着信を受ける設定の端末へ。`X-Internal-Secret` を照合)。body の `rooms` が在れば、
+//!   端末ごとに同じテナントの部屋だけを送る。無ければ `room_ids` を全テナントの端末へ (呼び手が `rooms` に替わるまでの間だけ)
 //! - `POST /devices/fcm-dismiss-test` — 試験の通知を閉じる (端末のテナントのほかの端末へ。認証なし = rust と同じ)
 //! - `POST /devices/test-fcm-all-exclude` — 試験の送信 (全テナントの着信を受ける端末へ。`X-Internal-Secret` を照合)
 //! - `POST /devices/trigger-update-dev` — dev 端末の OTA (全テナントの dev 端末へ。`X-Internal-Secret` を照合)
@@ -25,7 +26,7 @@
 //! - 失敗の応答 (`error`) とログに FCM の応答の本文を載せない ([`crate::fcm`])。ログは固定の語と件数だけ (端末の ID を出さない)
 //! - 一覧の文に並びを足した (端末の ID の順。rust は並びを決めていなかった)
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use alc_core_wasm::TenantId;
 use alc_worker_db::{PgClient, TxOutput};
@@ -48,6 +49,11 @@ pub mod sql {
     /// 全テナントの、有効で FCM token の在る端末 (着信の通知の対象)。SECURITY DEFINER の関数
     pub const LIST_FCM_DEVICES: &str =
         "SELECT id, fcm_token, call_enabled, call_schedule FROM alc_api.list_fcm_devices() ORDER BY id";
+
+    /// `LIST_FCM_DEVICES` の 1 つのテナントの分。$1 tenant_id
+    pub const TENANT_CALL_DEVICES: &str =
+        "SELECT id, fcm_token, call_enabled, call_schedule FROM alc_api.devices \
+          WHERE tenant_id = $1 AND status = 'active' AND fcm_token IS NOT NULL ORDER BY id";
 
     /// 全テナントの、着信を受ける端末 (試験の送信の対象)。SECURITY DEFINER の関数
     pub const LIST_ALL_CALLABLE: &str =
@@ -107,19 +113,36 @@ impl TxOutput for TargetDevice {}
 
 // --- DB ---
 
+fn fcm_device(r: &tokio_postgres::Row) -> FcmDevice {
+    FcmDevice {
+        id: r.get(0),
+        fcm_token: r.get(1),
+        call_enabled: r.get(2),
+        call_schedule: r.get(3),
+    }
+}
+
 pub async fn list_fcm_devices(pg: &mut PgClient) -> Result<Vec<FcmDevice>, Error> {
     pg.tenant_tx(Uuid::nil(), |tx| {
         Box::pin(async move {
             let rows = tx.query_typed(sql::LIST_FCM_DEVICES, &[]).await?;
-            Ok(rows
-                .iter()
-                .map(|r| FcmDevice {
-                    id: r.get(0),
-                    fcm_token: r.get(1),
-                    call_enabled: r.get(2),
-                    call_schedule: r.get(3),
-                })
-                .collect())
+            Ok(rows.iter().map(fcm_device).collect())
+        })
+    })
+    .await
+}
+
+/// 1 つのテナントの、着信の通知の対象
+pub async fn tenant_call_devices(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+) -> Result<Vec<FcmDevice>, Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let rows = tx
+                .query_typed(sql::TENANT_CALL_DEVICES, &[(&tenant_id, Type::UUID)])
+                .await?;
+            Ok(rows.iter().map(fcm_device).collect())
         })
     })
     .await
@@ -336,8 +359,19 @@ pub async fn notify_settings_changed(state: &AppState, tenant_id: Uuid, id: Uuid
 // --- 本文と応答 ---
 
 #[derive(Debug, Deserialize)]
+pub struct CallRoom {
+    pub room_id: String,
+    pub tenant_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct FcmNotifyCallBody {
+    /// 全テナントの端末へ送る部屋 (`rooms` を渡さない呼び手だけ)
+    #[serde(default)]
     pub room_ids: Vec<String>,
+    /// 部屋とそのテナント。在れば `room_ids` は見ない
+    #[serde(default)]
+    pub rooms: Option<Vec<CallRoom>>,
     #[serde(default)]
     pub exclude_device_ids: Vec<String>,
 }
@@ -458,6 +492,37 @@ pub fn public_router() -> Router<AppState> {
         .route("/devices/seat-alarm-notify", post(seat_alarm_notify))
 }
 
+/// 着信の通知の対象の端末と、その端末に送る部屋 (`room_ids` の JSON)。
+/// `rooms` が在れば、端末のテナントの部屋だけ。部屋の無いテナントの端末は入らない
+async fn call_targets(
+    pg: &mut PgClient,
+    room_ids: Vec<String>,
+    rooms: Option<Vec<CallRoom>>,
+) -> Result<Vec<(FcmDevice, String)>, Error> {
+    let Some(rooms) = rooms else {
+        if room_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = Value::from(room_ids).to_string();
+        let devices = list_fcm_devices(pg).await?;
+        return Ok(devices.into_iter().map(|d| (d, ids.clone())).collect());
+    };
+    let mut by_tenant: BTreeMap<Uuid, Vec<String>> = BTreeMap::new();
+    for room in rooms {
+        by_tenant
+            .entry(room.tenant_id)
+            .or_default()
+            .push(room.room_id);
+    }
+    let mut targets = Vec::new();
+    for (tenant_id, ids) in by_tenant {
+        let ids = Value::from(ids).to_string();
+        let devices = tenant_call_devices(pg, tenant_id).await?;
+        targets.extend(devices.into_iter().map(|d| (d, ids.clone())));
+    }
+    Ok(targets)
+}
+
 async fn fcm_notify_call(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -470,18 +535,14 @@ async fn fcm_notify_call(
         skipped: 0,
         errors: 0,
     };
-    if body.room_ids.is_empty() {
-        return Ok(Json(resp));
-    }
-    let devices = {
+    let targets = {
         let mut pg = state.pg.lock().await;
-        list_fcm_devices(&mut pg)
+        call_targets(&mut pg, body.room_ids, body.rooms)
             .await
             .map_err(|e| state.db_fail("fcm notify call", &e))?
     };
     let exclude: HashSet<&str> = body.exclude_device_ids.iter().map(String::as_str).collect();
-    let room_ids = Value::from(body.room_ids.clone()).to_string();
-    for device in &devices {
+    for (device, room_ids) in &targets {
         let now = (state.clock)();
         if exclude.contains(device.id.to_string().as_str())
             || !should_notify(device.call_enabled, device.call_schedule.as_ref(), now)
