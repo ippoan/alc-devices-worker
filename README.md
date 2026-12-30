@@ -43,6 +43,11 @@ FCM で端末に送る口 (W6b-c、`crates/devices/src/notify.rs`):
 | `/api/devices/trigger-update-dev` | POST | dev 端末の OTA (`X-Internal-Secret`) |
 | `/api/devices/{id}/test-fcm`・`/api/devices/test-fcm-all` | POST | 管理画面の試験の送信 |
 | `/api/devices/trigger-update` | POST | 管理画面の OTA |
+| `/api/devices/seat-alarm-notify` | POST | 席の警報の開始・停止 (`X-Internal-Secret`。cf-alc-recorder だけ) |
+| `/api/devices/{id}/seat-alarm-test` | POST | 管理画面から 1 台だけ席の警報を試す |
+| `/api/devices/seat-alarm-stop` | POST | 管理画面からテナントの携帯の警報を全部止める |
+| `/api/devices/seat-alarm-receipt` | PUT | 携帯からの「届いた」「止めた」(テナント・端末・行が合わなければ 404) |
+| `/api/devices/seat-alarm-deliveries` | GET | 席の警報を送った記録 (送った時刻の新しい順、`?limit=`) |
 
 着信の設定 (`call-settings`) で always_on・bp_enabled を変えると、端末に `settings_changed` を送る。
 

@@ -7,6 +7,7 @@
 //!   auth-worker の内部の口 (`/internal/devices/{device_id}/pairing-tenant`)
 //! - [`re_pair`] — kiosk 端末の再ペアリング (管理画面の window を開ける口と、端末の取り直しの口。発行は auth-worker の RPC) (W6b-b)
 //! - [`notify`] — FCM で端末に送る 7 口 (着信の通知・試験の送信と閉じる・OTA) (W6b-c)。送信は [`fcm`] (FCM HTTP v1)
+//! - [`seat_alarm_deliveries`] — 席の警報を携帯へ送った記録と、携帯からの「届いた」「止めた」(migration 303)
 //! - [`company_phones`] — 会社の携帯の台帳と対処の記録 (migration 297。キオスクの鍵でも呼ぶ。rust には無かった口)
 //!
 //! **管理画面の口だけが `X-Tenant-ID` を要る** (auth-worker が付ける。無い・UUID でない → 401。
@@ -21,6 +22,7 @@ pub mod devices;
 pub mod fcm;
 pub mod notify;
 pub mod re_pair;
+pub mod seat_alarm_deliveries;
 
 use std::sync::Arc;
 
@@ -62,6 +64,7 @@ pub fn router() -> Router<AppState> {
     let tenant = devices::tenant_router()
         .merge(re_pair::tenant_router())
         .merge(notify::tenant_router())
+        .merge(seat_alarm_deliveries::tenant_router())
         .merge(company_phones::tenant_router())
         .route_layer(middleware::from_fn(require_tenant_header));
     let api = tenant

@@ -75,15 +75,15 @@ jobs:
           cargo llvm-cov --locked -p devices --no-report 2>&1 | tee "$RUNNER_TEMP/devices-test.txt"
           # target ごとの結果の行だけを見る (ほかの target の行と取り違えない)
           awk '/Running unittests src\/lib\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/devices-test.txt" \
-            | grep -Eq '^test result: ok\. 14 passed; 0 failed; 0 ignored'
+            | grep -Eq '^test result: ok\. 15 passed; 0 failed; 0 ignored'
           awk '/Running tests\/admin_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/devices-test.txt" \
             | grep -Eq '^test result: ok\. 6 passed; 0 failed; 0 ignored'
           awk '/Running tests\/device_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/devices-test.txt" \
-            | grep -Eq '^test result: ok\. 7 passed; 0 failed; 0 ignored'
+            | grep -Eq '^test result: ok\. 8 passed; 0 failed; 0 ignored'
           awk '/Running tests\/re_pair_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/devices-test.txt" \
             | grep -Eq '^test result: ok\. 4 passed; 0 failed; 0 ignored'
           awk '/Running tests\/notify_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/devices-test.txt" \
-            | grep -Eq '^test result: ok\. 8 passed; 0 failed; 0 ignored'
+            | grep -Eq '^test result: ok\. 13 passed; 0 failed; 0 ignored'
           awk '/Running tests\/company_phones_db\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/devices-test.txt" \
             | grep -Eq '^test result: ok\. 4 passed; 0 failed; 0 ignored'
           # -p を付けないと直下の package (worker) だけが対象になり、報告が空になる

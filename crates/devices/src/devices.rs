@@ -7,7 +7,7 @@
 //! - `POST /devices/reject/{id}`・`disable/{id}`・`enable/{id}`・`DELETE /devices/{id}` (204。無ければ 404)
 //! - `PUT /devices/{id}/call-settings` (204) — 着信の設定
 //!
-//! 端末の口 (rust では公開。テナントは端末の ID から引く):
+//! 端末の口 (rust では公開。テナントは端末の ID から引く。端末からの更新の 4 口は、`X-Tenant-ID` が在れば端末のテナントと照合し、違えば 404):
 //! - `POST /devices/register/request` — QR 一時の登録の申請 (10 分)。`GET /devices/register/status/{code}` — その状態
 //! - `POST /devices/register/claim` — URL・Device Owner は即登録、QR 永久は承認待ち
 //! - `GET /devices/settings/{device_id}` — 端末の設定 (`X-Device-Token` を照合)
@@ -50,7 +50,7 @@ pub mod sql {
                 app_version_code, app_version_name, is_device_owner, is_dev_device, \
                 always_on, watchdog_running, created_at::text, updated_at::text, \
                 re_pair_authorized_until::text, last_re_pair_at::text, re_pair_count, hardware_id, \
-                bp_enabled \
+                bp_enabled, seat_alarm_enabled \
            FROM alc_api.devices WHERE tenant_id = $1 ORDER BY created_at DESC";
 
     /// 承認待ち (自分のテナントとテナント未定、期限内)。$1 tenant_id
@@ -120,11 +120,12 @@ pub mod sql {
     /// 削除。$1 tenant_id / $2 id
     pub const DELETE: &str = "DELETE FROM alc_api.devices WHERE tenant_id = $1 AND id = $2";
 
-    /// 着信の設定 (always_on・bp_enabled は NULL なら変えない)。$1 tenant_id / $2 id / $3 call_enabled / $4 call_schedule /
-    /// $5 always_on / $6 bp_enabled
+    /// 着信の設定 (always_on・bp_enabled・seat_alarm_enabled は NULL なら変えない)。$1 tenant_id / $2 id / $3 call_enabled /
+    /// $4 call_schedule / $5 always_on / $6 bp_enabled / $7 seat_alarm_enabled
     pub const UPDATE_CALL_SETTINGS: &str = "UPDATE alc_api.devices \
             SET call_enabled = $3, call_schedule = $4, always_on = COALESCE($5, always_on), \
-                bp_enabled = COALESCE($6, bp_enabled), updated_at = NOW() \
+                bp_enabled = COALESCE($6, bp_enabled), \
+                seat_alarm_enabled = COALESCE($7, seat_alarm_enabled), updated_at = NOW() \
           WHERE tenant_id = $1 AND id = $2";
 
     // ---- 端末の口 (テナントの決まる前の文は SECURITY DEFINER の関数か、USING (true) の登録の表だけ) ----
@@ -230,6 +231,8 @@ pub struct Device {
     pub re_pair_count: i32,
     pub hardware_id: Option<String>,
     pub bp_enabled: bool,
+    /// 席の警報を受ける携帯か (Refs ippoan/alc-app#1340。端末は読まない印)
+    pub seat_alarm_enabled: bool,
 }
 
 impl TxOutput for Device {}
@@ -265,6 +268,7 @@ fn device(r: &Row) -> Device {
         re_pair_count: r.get(26),
         hardware_id: r.get(27),
         bp_enabled: r.get(28),
+        seat_alarm_enabled: r.get(29),
     }
 }
 
@@ -573,13 +577,14 @@ pub async fn update_call_settings(
 ) -> Result<bool, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
-            let p: [Param; 6] = [
+            let p: [Param; 7] = [
                 (&tenant_id, Type::UUID),
                 (&id, Type::UUID),
                 (&body.call_enabled, Type::BOOL),
                 (&body.call_schedule, Type::JSONB),
                 (&body.always_on, Type::BOOL),
                 (&body.bp_enabled, Type::BOOL),
+                (&body.seat_alarm_enabled, Type::BOOL),
             ];
             Ok(tx.execute_typed(sql::UPDATE_CALL_SETTINGS, &p).await? > 0)
         })
@@ -783,9 +788,19 @@ pub enum DeviceReport {
     },
 }
 
-/// 端末のテナントを引き、そのテナントで端末の行を更新する。端末が無ければ `Ok(false)`
+/// 要求の `X-Tenant-ID`。`None` = ヘッダが無い (テナントを照合しない経路)、`Some(None)` = 在るが UUID でない
+pub type ClaimedTenant = Option<Option<Uuid>>;
+
+fn claimed_tenant(headers: &HeaderMap) -> ClaimedTenant {
+    headers
+        .get("X-Tenant-ID")
+        .map(|v| v.to_str().ok().and_then(|s| s.parse().ok()))
+}
+
+/// 端末のテナントを引き、そのテナントで端末の行を更新する。端末が無い・`claimed` が在って端末のテナントと違うなら `Ok(false)`
 pub async fn report(
     pg: &mut PgClient,
+    claimed: ClaimedTenant,
     device_id: Uuid,
     report: DeviceReport,
 ) -> Result<bool, Error> {
@@ -799,7 +814,7 @@ pub async fn report(
             })
         })
         .await?;
-    let Some(tenant_id) = tenant else {
+    let Some(tenant_id) = tenant.filter(|t| claimed.is_none_or(|c| c == Some(*t))) else {
         return Ok(false);
     };
     pg.tenant_tx(tenant_id, move |tx| {
@@ -1123,6 +1138,7 @@ pub struct UpdateCallSettingsBody {
     pub call_schedule: Option<Value>,
     pub always_on: Option<bool>,
     pub bp_enabled: Option<bool>,
+    pub seat_alarm_enabled: Option<bool>,
 }
 
 async fn call_settings_handler(
@@ -1141,7 +1157,7 @@ async fn call_settings_handler(
     if !found {
         return Err(StatusCode::NOT_FOUND);
     }
-    // always_on・bp_enabled が変わったら、端末に設定を取り直させる
+    // always_on・bp_enabled が変わったら、端末に設定を取り直させる (seat_alarm_enabled は端末が読まないので知らせない)
     if settings_changed {
         crate::notify::notify_settings_changed(&state, tenant_id, id).await;
     }
@@ -1389,15 +1405,16 @@ async fn settings_handler(
     Ok(Json(row.into()))
 }
 
-/// 端末からの更新の共通部分 (端末が無ければ 404、在れば 204)
+/// 端末からの更新の共通部分 (端末が無い・`X-Tenant-ID` が在って端末のテナントと違うなら 404、在れば 204)
 async fn device_report(
     state: &AppState,
+    headers: &HeaderMap,
     stage: &str,
     device_id: Uuid,
     r: DeviceReport,
 ) -> Result<StatusCode, StatusCode> {
     let mut pg = state.pg.lock().await;
-    let found = report(&mut pg, device_id, r)
+    let found = report(&mut pg, claimed_tenant(headers), device_id, r)
         .await
         .map_err(|e| state.db_fail(stage, &e))?;
     if found {
@@ -1415,10 +1432,11 @@ pub struct RegisterFcmTokenBody {
 
 async fn register_fcm_token(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<RegisterFcmTokenBody>,
 ) -> Result<StatusCode, StatusCode> {
     let r = DeviceReport::FcmToken(body.fcm_token);
-    device_report(&state, "fcm token", body.device_id, r).await
+    device_report(&state, &headers, "fcm token", body.device_id, r).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1431,6 +1449,7 @@ pub struct UpdateLastLoginBody {
 
 async fn update_last_login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<UpdateLastLoginBody>,
 ) -> Result<StatusCode, StatusCode> {
     let r = DeviceReport::LastLogin {
@@ -1438,7 +1457,7 @@ async fn update_last_login(
         name: body.employee_name,
         role: body.employee_role,
     };
-    device_report(&state, "last login", body.device_id, r).await
+    device_report(&state, &headers, "last login", body.device_id, r).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1454,6 +1473,7 @@ pub struct ReportVersionBody {
 
 async fn report_version(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<ReportVersionBody>,
 ) -> Result<StatusCode, StatusCode> {
     let r = DeviceReport::Version {
@@ -1462,7 +1482,7 @@ async fn report_version(
         is_device_owner: body.is_device_owner,
         is_dev_device: body.is_dev_device,
     };
-    device_report(&state, "report version", body.device_id, r).await
+    device_report(&state, &headers, "report version", body.device_id, r).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1473,10 +1493,11 @@ pub struct ReportWatchdogBody {
 
 async fn report_watchdog(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<ReportWatchdogBody>,
 ) -> Result<StatusCode, StatusCode> {
     let r = DeviceReport::Watchdog(body.running);
-    device_report(&state, "report watchdog", body.device_id, r).await
+    device_report(&state, &headers, "report watchdog", body.device_id, r).await
 }
 
 #[derive(Debug, Serialize)]

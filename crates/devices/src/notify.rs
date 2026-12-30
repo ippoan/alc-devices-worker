@@ -7,9 +7,13 @@
 //! - `POST /devices/test-fcm-all-exclude` — 試験の送信 (全テナントの着信を受ける端末へ。`X-Internal-Secret` を照合)
 //! - `POST /devices/trigger-update-dev` — dev 端末の OTA (全テナントの dev 端末へ。`X-Internal-Secret` を照合)
 //!
+//! - `POST /devices/seat-alarm-notify` — 席の警報の開始・停止 (body のテナントの携帯へ。`X-Internal-Secret` を照合。
+//!   呼び手は cf-alc-recorder だけ。Refs ippoan/alc-app#1340)
+//!
 //! 管理画面の口 (`X-Tenant-ID` 必須):
 //! - `POST /devices/{id}/test-fcm` — 1 台へ試験の送信。`POST /devices/test-fcm-all` — テナントの全端末へ
 //! - `POST /devices/trigger-update` — テナントの端末の OTA
+//! - `POST /devices/{id}/seat-alarm-test` — 1 台だけ席の警報を試しに鳴らす。`POST /devices/seat-alarm-stop` — テナントの携帯の警報を全部止める
 //!
 //! `X-Internal-Secret` は照合の値 (worker は Secrets Store の `INTERNAL_SHARED_SECRET`、本番だけ) と定数時間で比べる。
 //! **設定が無ければ 503** (fail-closed)。rust-alc-api の頃は照合の値 `FCM_INTERNAL_SECRET` が本番に無く、着信の FCM は届いていなかった。
@@ -36,7 +40,8 @@ use tokio_postgres::types::Type;
 use tokio_postgres::Error;
 use uuid::Uuid;
 
-use crate::fcm::{Data, FcmSend};
+use crate::fcm::{Data, FcmError, FcmSend};
+use crate::seat_alarm_deliveries::{self, NewDelivery};
 use crate::AppState;
 
 pub mod sql {
@@ -63,6 +68,11 @@ pub mod sql {
     /// テナントの、有効で FCM token の在る端末。$1 tenant_id
     pub const TENANT_FCM_DEVICES: &str = "SELECT id, device_name, fcm_token FROM alc_api.devices \
           WHERE tenant_id = $1 AND status = 'active' AND fcm_token IS NOT NULL ORDER BY id";
+
+    /// 席の警報を鳴らす端末 (`TENANT_FCM_DEVICES` のうち、印の在るもの)。$1 tenant_id
+    pub const SEAT_ALARM_DEVICES: &str =
+        "SELECT id, device_name, fcm_token FROM alc_api.devices \
+          WHERE tenant_id = $1 AND status = 'active' AND fcm_token IS NOT NULL AND seat_alarm_enabled ORDER BY id";
 
     /// OTA の対象 (dev だけかどうか)。$1 tenant_id / $2 dev だけ
     pub const OTA_DEVICES: &str =
@@ -193,14 +203,16 @@ pub async fn device_fcm_token(
     .await
 }
 
+/// `(tenant_id)` だけを取る文 (`TENANT_FCM_DEVICES`・`SEAT_ALARM_DEVICES`) で、送る端末を引く
 pub async fn tenant_fcm_devices(
     pg: &mut PgClient,
     tenant_id: Uuid,
+    statement: &'static str,
 ) -> Result<Vec<TargetDevice>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let rows = tx
-                .query_typed(sql::TENANT_FCM_DEVICES, &[(&tenant_id, Type::UUID)])
+                .query_typed(statement, &[(&tenant_id, Type::UUID)])
                 .await?;
             Ok(rows.iter().map(|r| target(r, false)).collect())
         })
@@ -355,6 +367,15 @@ pub struct TestFcmResponse {
     pub error: Option<String>,
 }
 
+impl From<Result<(), FcmError>> for TestFcmResponse {
+    fn from(r: Result<(), FcmError>) -> Self {
+        Self {
+            success: r.is_ok(),
+            error: r.err().map(|e| e.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct DeviceResult {
     pub device_id: Uuid,
@@ -397,6 +418,26 @@ pub struct TriggerUpdateResponse {
     pub results: Vec<DeviceResult>,
 }
 
+/// 席の警報の開始・停止 (cf-alc-recorder が送る)
+#[derive(Debug, Deserialize)]
+pub struct SeatAlarmNotifyBody {
+    pub tenant_id: Uuid,
+    pub seat_id: String,
+    /// 画面に出す名前 (開始のときだけ使う)
+    #[serde(default)]
+    pub label: Option<String>,
+    /// true = 開始 / false = 停止
+    pub active: bool,
+    /// 呼び手の時刻 (unix ms)。端末は席ごとにこの順で並べるので、そのまま渡す
+    pub at: i64,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct SeatAlarmResponse {
+    pub sent: usize,
+    pub errors: usize,
+}
+
 // --- 口 ---
 
 pub fn tenant_router() -> Router<AppState> {
@@ -404,6 +445,8 @@ pub fn tenant_router() -> Router<AppState> {
         .route("/devices/{id}/test-fcm", post(test_fcm))
         .route("/devices/test-fcm-all", post(test_fcm_all))
         .route("/devices/trigger-update", post(trigger_update))
+        .route("/devices/{id}/seat-alarm-test", post(seat_alarm_test))
+        .route("/devices/seat-alarm-stop", post(seat_alarm_stop))
 }
 
 pub fn public_router() -> Router<AppState> {
@@ -412,6 +455,7 @@ pub fn public_router() -> Router<AppState> {
         .route("/devices/fcm-dismiss-test", post(fcm_dismiss_test))
         .route("/devices/test-fcm-all-exclude", post(test_fcm_all_exclude))
         .route("/devices/trigger-update-dev", post(trigger_update_dev))
+        .route("/devices/seat-alarm-notify", post(seat_alarm_notify))
 }
 
 async fn fcm_notify_call(
@@ -526,31 +570,31 @@ async fn test_fcm_all_exclude(
     ))
 }
 
+/// 1 台への試験の送信の相手 (`test-fcm`・`seat-alarm-test` で共有)。FCM が無ければ 503、行が無ければ 404、token が無ければ 400
+async fn test_target<'a>(
+    state: &'a AppState,
+    tenant_id: Uuid,
+    id: Uuid,
+    stage: &str,
+) -> Result<(&'a dyn FcmSend, String), StatusCode> {
+    let fcm = state.fcm_or_503()?;
+    let mut pg = state.pg.lock().await;
+    let token = device_fcm_token(&mut pg, tenant_id, id)
+        .await
+        .map_err(|e| state.db_fail(stage, &e))?
+        .ok_or(StatusCode::NOT_FOUND)?
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    Ok((fcm, token))
+}
+
 async fn test_fcm(
     State(state): State<AppState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<TestFcmResponse>, StatusCode> {
-    let fcm = state.fcm_or_503()?;
-    let token = {
-        let mut pg = state.pg.lock().await;
-        device_fcm_token(&mut pg, tenant_id, id)
-            .await
-            .map_err(|e| state.db_fail("test fcm", &e))?
-            .ok_or(StatusCode::NOT_FOUND)?
-            .ok_or(StatusCode::BAD_REQUEST)?
-    };
+    let (fcm, token) = test_target(&state, tenant_id, id, "test fcm").await?;
     let d = data("test", Some((state.clock)()));
-    Ok(Json(match fcm.send(&token, d).await {
-        Ok(()) => TestFcmResponse {
-            success: true,
-            error: None,
-        },
-        Err(e) => TestFcmResponse {
-            success: false,
-            error: Some(e.to_string()),
-        },
-    }))
+    Ok(Json(fcm.send(&token, d).await.into()))
 }
 
 /// 端末ごとに送って結果を返す (`test-fcm-all`・OTA で共有)
@@ -582,7 +626,7 @@ async fn test_fcm_all(
     let fcm = state.fcm_or_503()?;
     let rows = {
         let mut pg = state.pg.lock().await;
-        tenant_fcm_devices(&mut pg, tenant_id)
+        tenant_fcm_devices(&mut pg, tenant_id, sql::TENANT_FCM_DEVICES)
             .await
             .map_err(|e| state.db_fail("test fcm all", &e))?
     };
@@ -687,6 +731,175 @@ async fn trigger_update_dev(
         }
     }
     Ok(Json(total))
+}
+
+// --- 席の警報 (Refs ippoan/alc-app#1340) ---
+
+/// 端末が圏外のとき、開始を預かる秒数 (古い警報を後から鳴らさない)
+const SEAT_ALARM_START_TTL_SECS: u32 = 3600;
+/// 停止を預かる秒数 (開始より長く。鳴っている端末に必ず届くように)
+const SEAT_ALARM_STOP_TTL_SECS: u32 = 86_400;
+/// 名前が無いときに画面に出す名前
+const SEAT_ALARM_DEFAULT_LABEL: &str = "点呼の席";
+const SEAT_ALARM_TEST_LABEL: &str = "警報の試し";
+
+/// 席の警報の 1 通 (FCM の data の欄は AlcoholChecker との約束)
+struct SeatAlarm {
+    action: &'static str,
+    seat_id: String,
+    /// 画面に出す名前 (開始だけ)
+    label: Option<String>,
+    at: i64,
+    ttl_secs: u32,
+}
+
+impl SeatAlarm {
+    fn start(seat_id: &str, label: &str, at: i64) -> Self {
+        Self {
+            action: "start",
+            seat_id: seat_id.to_owned(),
+            label: Some(label.to_owned()),
+            at,
+            ttl_secs: SEAT_ALARM_START_TTL_SECS,
+        }
+    }
+
+    fn stop(seat_id: &str, at: i64) -> Self {
+        Self {
+            action: "stop",
+            seat_id: seat_id.to_owned(),
+            label: None,
+            at,
+            ttl_secs: SEAT_ALARM_STOP_TTL_SECS,
+        }
+    }
+
+    fn data(&self, delivery_id: Option<Uuid>) -> Data {
+        let mut d = data("seat_alarm", None);
+        d.insert("action".to_owned(), self.action.to_owned());
+        d.insert("seat_id".to_owned(), self.seat_id.clone());
+        d.insert("at".to_owned(), self.at.to_string());
+        if let Some(label) = &self.label {
+            d.insert("label".to_owned(), label.clone());
+        }
+        if let Some(id) = delivery_id {
+            d.insert("delivery_id".to_owned(), id.to_string());
+        }
+        d
+    }
+
+    /// 1 台へ送り、記録を残す。失敗したら、その場で 1 回だけ送り直す (同じ 1 通なので行は 1 つ)。
+    /// 記録できなくても送る
+    async fn send(
+        &self,
+        state: &AppState,
+        fcm: &dyn FcmSend,
+        tenant_id: Uuid,
+        device_id: Uuid,
+        token: &str,
+    ) -> Result<(), FcmError> {
+        let new = NewDelivery {
+            device_id,
+            seat_id: self.seat_id.clone(),
+            label: self.label.clone(),
+            action: self.action,
+            at: self.at,
+            sent_at: (state.clock)(),
+        };
+        let delivery_id = seat_alarm_deliveries::begin(state, tenant_id, new).await;
+        let d = self.data(delivery_id);
+        let ttl = Some(self.ttl_secs);
+        let mut result = fcm.send_with_ttl(token, d.clone(), ttl).await;
+        if result.is_err() {
+            result = fcm.send_with_ttl(token, d, ttl).await;
+        }
+        if let Some(id) = delivery_id {
+            seat_alarm_deliveries::finish(state, tenant_id, id, result.is_ok()).await;
+        }
+        result
+    }
+}
+
+/// テナントの携帯 (`statement` で引く) の全部へ送る (内部の口と「全部止める」で共有)
+async fn send_seat_alarm(
+    state: &AppState,
+    tenant_id: Uuid,
+    statement: &'static str,
+    stage: &str,
+    alarm: SeatAlarm,
+) -> Result<Json<SeatAlarmResponse>, StatusCode> {
+    let fcm = state.fcm_or_503()?;
+    let devices = {
+        let mut pg = state.pg.lock().await;
+        tenant_fcm_devices(&mut pg, tenant_id, statement)
+            .await
+            .map_err(|e| state.db_fail(stage, &e))?
+    };
+    let mut resp = SeatAlarmResponse { sent: 0, errors: 0 };
+    for device in &devices {
+        let sent = alarm.send(state, fcm, tenant_id, device.id, &device.fcm_token);
+        match sent.await {
+            Ok(()) => resp.sent += 1,
+            Err(_) => resp.errors += 1,
+        }
+    }
+    (state.log)(&format!(
+        "devices: {stage} sent={} errors={}",
+        resp.sent, resp.errors
+    ));
+    Ok(Json(resp))
+}
+
+/// 開始は印の在る携帯だけ。停止は有効で token の在る携帯すべて (鳴っている間に印を外した携帯も止める)
+async fn seat_alarm_notify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SeatAlarmNotifyBody>,
+) -> Result<Json<SeatAlarmResponse>, StatusCode> {
+    check_internal_secret(state.internal_secret.as_deref(), &headers)?;
+    let (statement, stage, alarm) = if body.active {
+        let label = body.label.as_deref().unwrap_or(SEAT_ALARM_DEFAULT_LABEL);
+        (
+            sql::SEAT_ALARM_DEVICES,
+            "seat alarm start",
+            SeatAlarm::start(&body.seat_id, label, body.at),
+        )
+    } else {
+        (
+            sql::TENANT_FCM_DEVICES,
+            "seat alarm stop",
+            SeatAlarm::stop(&body.seat_id, body.at),
+        )
+    };
+    send_seat_alarm(&state, body.tenant_id, statement, stage, alarm).await
+}
+
+/// 1 台だけ試しに鳴らす (印は見ない。本番の席には触らない)
+async fn seat_alarm_test(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<TestFcmResponse>, StatusCode> {
+    let (fcm, token) = test_target(&state, tenant_id, id, "seat alarm test").await?;
+    let alarm = SeatAlarm::start("test", SEAT_ALARM_TEST_LABEL, (state.clock)());
+    let sent = alarm.send(&state, fcm, tenant_id, id, &token).await;
+    Ok(Json(sent.into()))
+}
+
+/// 鳴っている警報を全部止める (席を問わない)
+async fn seat_alarm_stop(
+    State(state): State<AppState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+) -> Result<Json<SeatAlarmResponse>, StatusCode> {
+    let alarm = SeatAlarm::stop("*", (state.clock)());
+    send_seat_alarm(
+        &state,
+        tenant_id,
+        sql::TENANT_FCM_DEVICES,
+        "seat alarm stop all",
+        alarm,
+    )
+    .await
 }
 
 #[cfg(test)]
