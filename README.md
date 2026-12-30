@@ -49,7 +49,7 @@ FCM で端末に送る口 (W6b-c、`crates/devices/src/notify.rs`):
 | `/api/devices/seat-alarm-receipt` | PUT | 携帯からの「届いた」「止めた」(テナント・端末・行が合わなければ 404) |
 | `/api/devices/seat-alarm-deliveries` | GET | 席の警報を送った記録 (送った時刻の新しい順、`?limit=`) |
 
-着信の設定 (`call-settings`) で always_on・bp_enabled を変えると、端末に `settings_changed` を送る。
+着信の設定 (`call-settings`) を保存すると、端末に `settings_changed` を送る。
 
 ## 開発
 

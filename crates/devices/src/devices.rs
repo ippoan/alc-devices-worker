@@ -20,7 +20,7 @@
 //!   (rust の `code_exists` の繰り返し) は持たない (122 bit の乱数で、表の UNIQUE が最後の守り)
 //! - 端末の表の文に tenant_id を明示した (rust は RLS 任せ)。承認の対象の登録は、承認者のテナントかテナント未定のものだけ引く
 //!   (rust は ID で引いて、更新の RLS で他テナントの登録を書き換えられないだけだった)
-//! - 着信の設定で always_on・bp_enabled が変わったときの FCM の通知 (`settings_changed`) は [`crate::notify`] が送る (W6b-c)。
+//! - 着信の設定を保存したときの FCM の通知 (`settings_changed`) は [`crate::notify`] が送る (W6b-c)。
 //!   送り終えてから 204 を返す (FCM が無い・送れなくても 204 = rust と同じ)
 //! - ログに端末の ID・コード・社員の名前を出さない (固定の語だけ)
 
@@ -1148,7 +1148,6 @@ async fn call_settings_handler(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateCallSettingsBody>,
 ) -> Result<StatusCode, StatusCode> {
-    let settings_changed = body.always_on.is_some() || body.bp_enabled.is_some();
     let found = {
         let mut pg = state.pg.lock().await;
         update_call_settings(&mut pg, tenant_id, id, body)
@@ -1158,10 +1157,8 @@ async fn call_settings_handler(
     if !found {
         return Err(StatusCode::NOT_FOUND);
     }
-    // always_on・bp_enabled が変わったら、端末に設定を取り直させる (seat_alarm_enabled は端末が読まないので知らせない)
-    if settings_changed {
-        crate::notify::notify_settings_changed(&state, tenant_id, id).await;
-    }
+    // 端末は設定を控えているので、どの項目を変えても取り直させる
+    crate::notify::notify_settings_changed(&state, tenant_id, id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

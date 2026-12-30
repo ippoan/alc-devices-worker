@@ -337,7 +337,7 @@ impl AppState {
     }
 }
 
-/// 着信の設定で always_on・bp_enabled が変わったとき、端末に設定を取り直させる (rust の `settings_changed`)。
+/// 着信の設定を保存したとき、端末に設定を取り直させる (rust の `settings_changed`)。
 /// FCM が無い・token が無い・送れないときは何もしない (応答は 204 のまま = rust と同じ)
 pub async fn notify_settings_changed(state: &AppState, tenant_id: Uuid, id: Uuid) {
     let Some(fcm) = state.fcm.as_deref() else {

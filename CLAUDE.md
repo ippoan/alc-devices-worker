@@ -50,7 +50,7 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
   `device_registration_requests`) だけを nil のテナントの transaction で流す。`devices` を読み書きするのは、テナントが決まってから。
 - 端末の表の文には tenant_id を明示する (rust は RLS 任せ)。承認・却下の対象の登録は「自分のテナントかテナント未定」だけ。
 - 登録のコードと settings_token は DB が作る (`gen_random_uuid()`)。wasm で乱数を引かない。
-- 着信の設定 (`call-settings`) で always_on・bp_enabled を変えたら、送り終えてから 204 を返す (`notify::notify_settings_changed`。送れなくても 204)。
+- 着信の設定 (`call-settings`) を保存したら (どの項目でも)、送り終えてから 204 を返す (`notify::notify_settings_changed`。送れなくても 204)。
 - FCM の失敗の文 (`test-fcm` 等の `error`) とログに、FCM・token の交換の応答の本文を載せない (status だけ)。全テナントを横断する 3 口の読み取りは
   SECURITY DEFINER の関数 (`list_fcm_devices` (`fcm-notify-call` は body に `rooms` が無いときだけ。在ればテナントごとに引く)・`list_all_callable_devices`・`list_dev_device_tenant_ids`、migration 158) だけ。
 - 再ペアリングの判定の値は rust の既定値の定数 (`re_pair::POLICY`・`WINDOW_SECS`。本番の Cloud Run は `RE_PAIR_*` を設定していなかった)。判定の「今」は DB の `now()`。

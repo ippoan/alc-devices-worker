@@ -795,7 +795,7 @@ async fn trigger_update_and_dev() {
     assert!(fcm.to(&other).is_empty());
 }
 
-/// 着信の設定: always_on・bp_enabled が変わったときだけ端末に settings_changed を送る。送れなくても 204
+/// 着信の設定: どの項目を変えても、保存できたら端末に settings_changed を送る。保存できなければ送らない。送れなくても 204
 #[tokio::test]
 async fn call_settings_notifies_the_device() {
     let t = tenant().await;
@@ -834,30 +834,26 @@ async fn call_settings_notifies_the_device() {
             .status
         }
     };
-    assert_eq!(put(ok_id, json!({ "call_enabled": true })).await, 204);
-    // 席の警報の印は端末が読まないので、知らせない
-    assert_eq!(
-        put(
-            ok_id,
-            json!({ "call_enabled": true, "seat_alarm_enabled": true })
-        )
-        .await,
-        204
-    );
-    assert!(fcm.to(&ok).is_empty());
-    assert_eq!(
-        put(ok_id, json!({ "call_enabled": true, "always_on": true })).await,
-        204
-    );
-    assert_eq!(
-        put(ok_id, json!({ "call_enabled": false, "bp_enabled": false })).await,
-        204
-    );
+    let bodies = [
+        json!({ "call_enabled": false }),
+        json!({ "call_enabled": true, "call_schedule": { "enabled": true } }),
+        json!({ "call_enabled": true, "seat_alarm_enabled": true }),
+        json!({ "call_enabled": true, "always_on": true }),
+        json!({ "call_enabled": false, "bp_enabled": false }),
+    ];
     let want = Data::from([
         ("type".to_owned(), "settings_changed".to_owned()),
         ("timestamp".to_owned(), ts()),
     ]);
-    assert_eq!(fcm.to(&ok), vec![want.clone(), want]);
+    for (i, body) in bodies.into_iter().enumerate() {
+        assert_eq!(put(ok_id, body).await, 204);
+        assert_eq!(fcm.to(&ok), vec![want.clone(); i + 1]);
+    }
+    assert_eq!(
+        put(Uuid::new_v4(), json!({ "call_enabled": true })).await,
+        404
+    );
+    assert_eq!(fcm.sent.lock().unwrap().len(), 5);
     assert_eq!(
         put(
             no_token,
@@ -886,7 +882,7 @@ async fn call_settings_notifies_the_device() {
     )
     .await;
     assert_eq!(got.status, 204);
-    assert_eq!(fcm.to(&ok).len(), 2);
+    assert_eq!(fcm.to(&ok).len(), 5);
 }
 
 /// 席の警報の data
