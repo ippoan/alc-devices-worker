@@ -52,9 +52,9 @@ URL が無ければ失敗 (skip しない)。接続ロールは `alc_api_rt`。
 - 登録のコードと settings_token は DB が作る (`gen_random_uuid()`)。wasm で乱数を引かない。
 - 着信の設定 (`call-settings`) で always_on・bp_enabled を変えたら、送り終えてから 204 を返す (`notify::notify_settings_changed`。送れなくても 204)。
 - FCM の失敗の文 (`test-fcm` 等の `error`) とログに、FCM・token の交換の応答の本文を載せない (status だけ)。全テナントを横断する 3 口の読み取りは
-  SECURITY DEFINER の関数 (`list_fcm_devices`・`list_all_callable_devices`・`list_dev_device_tenant_ids`、migration 158) だけ。
+  SECURITY DEFINER の関数 (`list_fcm_devices` (`fcm-notify-call` は body に `rooms` が無いときだけ。在ればテナントごとに引く)・`list_all_callable_devices`・`list_dev_device_tenant_ids`、migration 158) だけ。
 - 再ペアリングの判定の値は rust の既定値の定数 (`re_pair::POLICY`・`WINDOW_SECS`。本番の Cloud Run は `RE_PAIR_*` を設定していなかった)。判定の「今」は DB の `now()`。
 - DB は `PgClient::tenant_tx` + `query_typed` 系だけ。名前付き prepared statement 禁止。Row を tx の外へ出さない。
-- `coverage_100.toml` の登録を外さない。CI の本数 (lib 15・admin_db 6・device_db 8・re_pair_db 4・notify_db 13・company_phones_db 4) はテストを足したら上げる。
+- `coverage_100.toml` の登録を外さない。CI の本数 (lib 15・admin_db 6・device_db 8・re_pair_db 4・notify_db 14・company_phones_db 4) はテストを足したら上げる。
 - public repo: ホスト名・tenant UUID・個人情報を書かない。`v*` タグ = 本番 (Tag Release 手動)。
 - kit の rev は直下 `Cargo.toml` の 1 か所 (alc-people-worker と同じ rev)。
