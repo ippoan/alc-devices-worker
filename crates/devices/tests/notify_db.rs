@@ -55,6 +55,16 @@ impl FakeFcm {
             .collect()
     }
 
+    /// `token` に送った席の警報の data (乱数の delivery_id は、在ることを確かめて外す)
+    fn alarms(&self, token: &str) -> Vec<Data> {
+        let mut sent = self.to(token);
+        for d in &mut sent {
+            let id = d.remove("delivery_id").unwrap();
+            assert!(id.parse::<Uuid>().is_ok());
+        }
+        sent
+    }
+
     /// `token` への送信の ttl
     fn ttls(&self, token: &str) -> Vec<Option<u32>> {
         self.sent
@@ -898,9 +908,9 @@ async fn seat_alarm_notify_targets_the_tenant() {
     .await;
     assert_eq!(got, json!({ "sent": 2, "errors": 1 }));
     let start = alarm("start", "alarm-0011", Some("本社の席"), at);
-    assert_eq!(fcm.to(&on), vec![start.clone()]);
-    assert_eq!(fcm.to(&flaky), vec![start.clone(), start.clone()]);
-    assert_eq!(fcm.to(&bad), vec![start.clone(), start]);
+    assert_eq!(fcm.alarms(&on), vec![start.clone()]);
+    assert_eq!(fcm.alarms(&flaky), vec![start.clone(), start.clone()]);
+    assert_eq!(fcm.alarms(&bad), vec![start.clone(), start]);
     assert_eq!(fcm.ttls(&on), vec![Some(3600)]);
     assert!(fcm.to(&off).is_empty(), "印の無い携帯に開始を送らない");
 
@@ -911,8 +921,8 @@ async fn seat_alarm_notify_targets_the_tenant() {
     .await;
     assert_eq!(got, json!({ "sent": 3, "errors": 1 }));
     let stop = alarm("stop", "alarm-0011", None, at + 1);
-    assert_eq!(fcm.to(&off), vec![stop.clone()]);
-    assert_eq!(fcm.to(&on).last(), Some(&stop));
+    assert_eq!(fcm.alarms(&off), vec![stop.clone()]);
+    assert_eq!(fcm.alarms(&on).last(), Some(&stop));
     assert_eq!(fcm.ttls(&on), vec![Some(3600), Some(86_400)]);
 
     // 名前が無ければ決まった名前で鳴らす
@@ -920,7 +930,7 @@ async fn seat_alarm_notify_targets_the_tenant() {
         notify(json!({ "tenant_id": t, "seat_id": "alarm-0011", "active": true, "at": at + 2 }));
     assert_eq!(got.await["errors"], 1);
     assert_eq!(
-        fcm.to(&on).last(),
+        fcm.alarms(&on).last(),
         Some(&alarm("start", "alarm-0011", Some("点呼の席"), at + 2))
     );
 
@@ -965,7 +975,7 @@ async fn seat_alarm_test_and_stop_all() {
     let got = test(ids[0], t).await;
     assert_eq!((got.status, got.json()), (200, json!({ "success": true })));
     assert_eq!(
-        fcm.to(&one),
+        fcm.alarms(&one),
         vec![alarm("start", "test", Some("警報の試し"), NOW_MS)]
     );
     assert_eq!(fcm.ttls(&one), vec![Some(3600)]);
@@ -978,7 +988,7 @@ async fn seat_alarm_test_and_stop_all() {
             json!({ "success": false, "error": "FCM send error: FCM API returned 404" })
         )
     );
-    assert_eq!(fcm.to(&bad).len(), 2);
+    assert_eq!(fcm.alarms(&bad).len(), 2);
     assert_eq!(test(ids[2], t).await.status, 400);
     assert_eq!(test(ids[0], other).await.status, 404);
 
@@ -993,14 +1003,234 @@ async fn seat_alarm_test_and_stop_all() {
         (200, json!({ "sent": 2, "errors": 1 }))
     );
     let stop = alarm("stop", "*", None, NOW_MS);
-    assert_eq!(fcm.to(&peer), vec![stop.clone()]);
-    assert_eq!(fcm.to(&one).last(), Some(&stop));
+    assert_eq!(fcm.alarms(&peer), vec![stop.clone()]);
+    assert_eq!(fcm.alarms(&one).last(), Some(&stop));
     assert_eq!(fcm.ttls(&peer), vec![Some(86_400)]);
     assert!(fcm.to(&foreign).is_empty());
     assert_eq!(
         app.logs(),
         vec!["devices: seat alarm stop all sent=2 errors=1"]
     );
+}
+
+/// 一覧を引く
+async fn deliveries(app: &App, tenant_id: Uuid, query: &str) -> Vec<Value> {
+    let uri = format!("/api/devices/seat-alarm-deliveries{query}");
+    let got = call_with(app, "GET", &uri, Some(tenant_id), &[], None).await;
+    assert_eq!(got.status, 200);
+    got.json()["deliveries"].as_array().unwrap().clone()
+}
+
+/// 送った記録: 送るごとに 1 行 (送り直しても 1 行)。FCM に載せた delivery_id がその行で、受け付けたかが残る。
+/// 一覧は自分のテナントだけ、新しい順、件数を絞れる
+#[tokio::test]
+async fn seat_alarm_deliveries_are_recorded() {
+    let (t, other) = (tenant().await, tenant().await);
+    let fcm = Arc::new(FakeFcm::default());
+    let app = app_with(Some(fcm.clone()), Some(SECRET)).await;
+    let (flaky, bad) = (tok("flaky-"), tok("bad-"));
+    let mut ids = Vec::new();
+    for (name, token) in [("受付", &flaky), ("倉庫", &bad)] {
+        let d = Dev {
+            name,
+            token: Some(token.clone()),
+            seat_alarm: true,
+            ..Dev::default()
+        };
+        ids.push(device(t, d).await);
+    }
+    let body = json!({
+        "tenant_id": t, "seat_id": "alarm-0011", "label": "本社の席", "active": true, "at": NOW_MS - 60_001,
+    });
+    let uri = "/api/devices/seat-alarm-notify";
+    let got = post(&app, uri, None, Some(SECRET), body).await;
+    assert_eq!(got.json(), json!({ "sent": 1, "errors": 1 }));
+    let delivery_id = |token: &str| {
+        let sent = fcm.to(token);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1], "送り直しも同じ 1 通");
+        sent[0]["delivery_id"].clone()
+    };
+
+    let rows = deliveries(&app, t, "").await;
+    assert_eq!(rows.len(), 2);
+    for (id, name, token, ok) in [
+        (ids[0], "受付", &flaky, true),
+        (ids[1], "倉庫", &bad, false),
+    ] {
+        let row = rows.iter().find(|r| r["device_id"] == json!(id)).unwrap();
+        assert_eq!(
+            row,
+            &json!({
+                "id": delivery_id(token), "device_id": id, "device_name": name, "seat_id": "alarm-0011",
+                "label": "本社の席", "action": "start", "at": "2026-10-28T01:28:59.999Z",
+                "sent_at": "2026-10-28T01:30:00Z", "sent_ok": ok, "received_at": null, "priority": null,
+                "stopped_at": null,
+            })
+        );
+    }
+
+    // 停止と試しも残る。新しい順・件数 (範囲の外は丸める)
+    admin()
+        .await
+        .execute(
+            "UPDATE alc_api.seat_alarm_deliveries SET sent_at = sent_at - INTERVAL '1 hour' WHERE tenant_id = $1",
+            &[&t],
+        )
+        .await
+        .unwrap();
+    let test = format!("/api/devices/{}/seat-alarm-test", ids[0]);
+    assert_eq!(
+        post(&app, &test, Some(t), None, json!({})).await.status,
+        200
+    );
+    let rows = deliveries(&app, t, "?limit=1").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0]["seat_id"].clone(), rows[0]["label"].clone()),
+        (json!("test"), json!("警報の試し"))
+    );
+    assert_eq!(deliveries(&app, t, "?limit=0").await.len(), 1);
+    assert_eq!(deliveries(&app, t, "?limit=100000").await.len(), 3);
+    assert!(deliveries(&app, other, "").await.is_empty());
+    support::assert_logs_clean(&app, &[flaky, bad, ids[0].to_string(), t.to_string()]);
+}
+
+/// 記録の行を作れなくても警報は送る (delivery_id 無し)。読み取りだけのロールで INSERT を失敗させる
+#[tokio::test]
+async fn seat_alarm_is_sent_even_if_the_record_fails() {
+    let t = tenant().await;
+    let fcm = Arc::new(FakeFcm::default());
+    let app = build_full(
+        support::client_as(support::READ_ONLY_ROLE).await,
+        None,
+        Some(fcm.clone() as SharedFcm),
+        Some(SECRET),
+    );
+    let on = tok("on-");
+    alarm_devices(t, &[(&on, true, "active")]).await;
+    let body =
+        json!({ "tenant_id": t, "seat_id": "alarm-0011", "label": "席", "active": true, "at": 5 });
+    let uri = "/api/devices/seat-alarm-notify";
+    let got = post(&app, uri, None, Some(SECRET), body).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (200, json!({ "sent": 1, "errors": 0 }))
+    );
+    assert_eq!(
+        fcm.to(&on),
+        vec![alarm("start", "alarm-0011", Some("席"), 5)]
+    );
+    let logs = app.logs();
+    assert_eq!(logs.len(), 2);
+    assert!(logs[0].starts_with("devices: seat alarm record failed: db ("));
+}
+
+/// 携帯からの知らせ: 時刻は worker の時計 − 経過 (0〜24 時間に丸める)。各欄は最初の 1 回だけ。
+/// ほかの端末・ほかのテナントの行は書けない (404)
+#[tokio::test]
+async fn seat_alarm_receipts() {
+    let (t, other) = (tenant().await, tenant().await);
+    let fcm = Arc::new(FakeFcm::default());
+    let app = app_with(Some(fcm.clone()), None).await;
+    let mut phones = Vec::new();
+    for tenant_id in [t, t, other] {
+        let token = tok("p-");
+        let d = Dev {
+            token: Some(token.clone()),
+            ..Dev::default()
+        };
+        let id = device(tenant_id, d).await;
+        let uri = format!("/api/devices/{id}/seat-alarm-test");
+        post(&app, &uri, Some(tenant_id), None, json!({})).await;
+        phones.push((id, fcm.to(&token)[0]["delivery_id"].clone()));
+    }
+    let (me, mine) = phones[0].clone();
+    let put = |tenant_id: Option<Uuid>, body: Value| {
+        let app = &app;
+        async move {
+            let uri = "/api/devices/seat-alarm-receipt";
+            let got = call_with(app, "PUT", uri, tenant_id, &[], Some(body)).await;
+            got.status
+        }
+    };
+    let receipt = |device_id: Uuid, delivery_id: &str, event: &str, elapsed_ms: i64| {
+        json!({
+            "delivery_id": delivery_id, "device_id": device_id, "event": event, "elapsed_ms": elapsed_ms, "priority": "high",
+        })
+    };
+
+    // 合わない組は 404: 同じテナントのほかの端末の行・ほかのテナントの行・無い行・自分の行をほかのテナントとして
+    let missing = Uuid::new_v4().to_string();
+    for (tenant_id, device_id, delivery_id) in [
+        (t, me, &phones[1].1),
+        (t, phones[1].0, &mine),
+        (t, me, &phones[2].1),
+        (t, phones[2].0, &phones[2].1),
+        (other, me, &mine),
+        (t, me, &missing),
+    ] {
+        for event in ["received", "stopped"] {
+            let body = receipt(device_id, delivery_id, event, 0);
+            assert_eq!(put(Some(tenant_id), body).await, 404);
+        }
+    }
+    let untouched = |rows: Vec<Value>| {
+        rows.iter().all(|r| {
+            r["received_at"].is_null() && r["priority"].is_null() && r["stopped_at"].is_null()
+        })
+    };
+    assert!(untouched(deliveries(&app, t, "").await));
+    assert!(untouched(deliveries(&app, other, "").await));
+    // テナントのヘッダが無ければ 401、知らない出来事は 422
+    let ok = receipt(me, &mine, "received", 1_500);
+    assert_eq!(put(None, ok.clone()).await, 401);
+    assert_eq!(put(Some(t), receipt(me, &mine, "rang", 0)).await, 422);
+
+    let row = |id: Uuid| {
+        let app = &app;
+        async move {
+            let rows = deliveries(app, t, "").await;
+            rows.into_iter()
+                .find(|r| r["device_id"] == json!(id))
+                .unwrap()
+        }
+    };
+    assert_eq!(put(Some(t), ok).await, 204);
+    assert_eq!(put(Some(t), receipt(me, &mine, "stopped", -5)).await, 204);
+    // 二度目は 204 で、書き換えない
+    for event in ["received", "stopped"] {
+        let mut again = receipt(me, &mine, event, 60_000);
+        again["priority"] = json!("normal");
+        assert_eq!(put(Some(t), again).await, 204);
+    }
+    let r = row(me).await;
+    assert_eq!(r["received_at"], "2026-10-28T01:29:58.500Z");
+    assert_eq!(r["priority"], "high");
+    assert_eq!(r["stopped_at"], "2026-10-28T01:30:00Z");
+
+    // 知らない優先度は書かず、届いた時刻は残す。経過は 24 時間まで
+    let (peer, peer_delivery) = phones[1].clone();
+    let mut odd = receipt(peer, &peer_delivery, "received", i64::MAX);
+    odd["priority"] = json!("unknown");
+    assert_eq!(put(Some(t), odd).await, 204);
+    let r = row(peer).await;
+    assert_eq!(r["received_at"], "2026-10-27T01:30:00Z");
+    assert!(r["priority"].is_null() && r["stopped_at"].is_null());
+    assert!(app.logs().is_empty());
+
+    // DB の失敗は 500
+    let broken = build_full(broken_client().await, None, None, None);
+    let uri = "/api/devices/seat-alarm-receipt";
+    let body = Some(receipt(me, &mine, "received", 0));
+    let got = call_with(&broken, "PUT", uri, Some(t), &[], body).await;
+    assert_eq!(got.status, 500);
+    let uri = "/api/devices/seat-alarm-deliveries";
+    let got = call_with(&broken, "GET", uri, Some(t), &[], None).await;
+    assert_eq!(got.status, 500);
+    let logs = broken.logs();
+    assert!(logs[0].starts_with("devices: seat alarm receipt failed: db ("));
+    assert!(logs[1].starts_with("devices: seat alarm deliveries failed: db ("));
 }
 
 /// (uri, テナント, X-Internal-Secret, 本文, ログの段の名前)

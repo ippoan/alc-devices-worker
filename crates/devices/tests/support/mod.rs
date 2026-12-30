@@ -39,6 +39,7 @@ pub const TABLES: &[&str] = &[
     "device_registration_requests",
     "company_phones",
     "company_phone_events",
+    "seat_alarm_deliveries",
 ];
 
 fn migrations_dir() -> std::path::PathBuf {

@@ -27,6 +27,10 @@ path = "crates/devices/src/notify.rs"
 [[files]]
 path = "crates/devices/src/fcm.rs"
 
+# 席の警報を携帯へ送った記録 (tests/notify_db.rs が実 DB で通す)
+[[files]]
+path = "crates/devices/src/seat_alarm_deliveries.rs"
+
 # 会社の携帯の台帳と対処の記録 (tests/company_phones_db.rs が実 DB で通す)
 [[files]]
 path = "crates/devices/src/company_phones.rs"

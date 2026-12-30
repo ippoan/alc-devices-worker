@@ -41,6 +41,7 @@ use tokio_postgres::Error;
 use uuid::Uuid;
 
 use crate::fcm::{Data, FcmError, FcmSend};
+use crate::seat_alarm_deliveries::{self, NewDelivery};
 use crate::AppState;
 
 pub mod sql {
@@ -742,42 +743,80 @@ const SEAT_ALARM_STOP_TTL_SECS: u32 = 86_400;
 const SEAT_ALARM_DEFAULT_LABEL: &str = "点呼の席";
 const SEAT_ALARM_TEST_LABEL: &str = "警報の試し";
 
-/// 席の警報の 1 通 (FCM の data と ttl。欄は AlcoholChecker との約束)
+/// 席の警報の 1 通 (FCM の data の欄は AlcoholChecker との約束)
 struct SeatAlarm {
-    data: Data,
+    action: &'static str,
+    seat_id: String,
+    /// 画面に出す名前 (開始だけ)
+    label: Option<String>,
+    at: i64,
     ttl_secs: u32,
 }
 
 impl SeatAlarm {
-    fn new(action: &str, seat_id: &str, at: i64, ttl_secs: u32) -> Self {
-        let mut d = data("seat_alarm", None);
-        d.insert("action".to_owned(), action.to_owned());
-        d.insert("seat_id".to_owned(), seat_id.to_owned());
-        d.insert("at".to_owned(), at.to_string());
-        Self { data: d, ttl_secs }
-    }
-
     fn start(seat_id: &str, label: &str, at: i64) -> Self {
-        let mut alarm = Self::new("start", seat_id, at, SEAT_ALARM_START_TTL_SECS);
-        alarm.data.insert("label".to_owned(), label.to_owned());
-        alarm
+        Self {
+            action: "start",
+            seat_id: seat_id.to_owned(),
+            label: Some(label.to_owned()),
+            at,
+            ttl_secs: SEAT_ALARM_START_TTL_SECS,
+        }
     }
 
     fn stop(seat_id: &str, at: i64) -> Self {
-        Self::new("stop", seat_id, at, SEAT_ALARM_STOP_TTL_SECS)
+        Self {
+            action: "stop",
+            seat_id: seat_id.to_owned(),
+            label: None,
+            at,
+            ttl_secs: SEAT_ALARM_STOP_TTL_SECS,
+        }
     }
 
-    /// 1 台へ送る。失敗したら、その場で 1 回だけ送り直す
-    async fn send(&self, fcm: &dyn FcmSend, token: &str) -> Result<(), FcmError> {
-        let ttl = Some(self.ttl_secs);
-        if fcm
-            .send_with_ttl(token, self.data.clone(), ttl)
-            .await
-            .is_ok()
-        {
-            return Ok(());
+    fn data(&self, delivery_id: Option<Uuid>) -> Data {
+        let mut d = data("seat_alarm", None);
+        d.insert("action".to_owned(), self.action.to_owned());
+        d.insert("seat_id".to_owned(), self.seat_id.clone());
+        d.insert("at".to_owned(), self.at.to_string());
+        if let Some(label) = &self.label {
+            d.insert("label".to_owned(), label.clone());
         }
-        fcm.send_with_ttl(token, self.data.clone(), ttl).await
+        if let Some(id) = delivery_id {
+            d.insert("delivery_id".to_owned(), id.to_string());
+        }
+        d
+    }
+
+    /// 1 台へ送り、記録を残す。失敗したら、その場で 1 回だけ送り直す (同じ 1 通なので行は 1 つ)。
+    /// 記録できなくても送る
+    async fn send(
+        &self,
+        state: &AppState,
+        fcm: &dyn FcmSend,
+        tenant_id: Uuid,
+        device_id: Uuid,
+        token: &str,
+    ) -> Result<(), FcmError> {
+        let new = NewDelivery {
+            device_id,
+            seat_id: self.seat_id.clone(),
+            label: self.label.clone(),
+            action: self.action,
+            at: self.at,
+            sent_at: (state.clock)(),
+        };
+        let delivery_id = seat_alarm_deliveries::begin(state, tenant_id, new).await;
+        let d = self.data(delivery_id);
+        let ttl = Some(self.ttl_secs);
+        let mut result = fcm.send_with_ttl(token, d.clone(), ttl).await;
+        if result.is_err() {
+            result = fcm.send_with_ttl(token, d, ttl).await;
+        }
+        if let Some(id) = delivery_id {
+            seat_alarm_deliveries::finish(state, tenant_id, id, result.is_ok()).await;
+        }
+        result
     }
 }
 
@@ -798,7 +837,8 @@ async fn send_seat_alarm(
     };
     let mut resp = SeatAlarmResponse { sent: 0, errors: 0 };
     for device in &devices {
-        match alarm.send(fcm, &device.fcm_token).await {
+        let sent = alarm.send(state, fcm, tenant_id, device.id, &device.fcm_token);
+        match sent.await {
             Ok(()) => resp.sent += 1,
             Err(_) => resp.errors += 1,
         }
@@ -842,7 +882,8 @@ async fn seat_alarm_test(
 ) -> Result<Json<TestFcmResponse>, StatusCode> {
     let (fcm, token) = test_target(&state, tenant_id, id, "seat alarm test").await?;
     let alarm = SeatAlarm::start("test", SEAT_ALARM_TEST_LABEL, (state.clock)());
-    Ok(Json(alarm.send(fcm, &token).await.into()))
+    let sent = alarm.send(&state, fcm, tenant_id, id, &token).await;
+    Ok(Json(sent.into()))
 }
 
 /// 鳴っている警報を全部止める (席を問わない)
