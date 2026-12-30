@@ -441,6 +441,60 @@ async fn device_reports() {
     assert!(app.logs().is_empty());
 }
 
+/// 端末からの更新の 4 口: `X-Tenant-ID` が在って端末のテナントと違えば 404 で、何も書かない。同じなら通る
+#[tokio::test]
+async fn device_reports_check_the_tenant_header() {
+    let app = support::app().await;
+    let (t, other) = (tenant().await, tenant().await);
+    let d = device(t, "active", None).await;
+    let emp = employee(t, "乗務 一郎").await;
+    let cases = [
+        (
+            "/api/devices/register-fcm-token",
+            json!({ "device_id": d, "fcm_token": "tok-1" }),
+        ),
+        (
+            "/api/devices/update-last-login",
+            json!({ "device_id": d, "employee_id": emp, "employee_name": "乗務 一郎", "employee_role": ["driver"] }),
+        ),
+        (
+            "/api/devices/report-version",
+            json!({ "device_id": d, "version_code": 42, "version_name": "1.4.2" }),
+        ),
+        (
+            "/api/devices/report-watchdog",
+            json!({ "device_id": d, "running": true }),
+        ),
+    ];
+    let written = || async {
+        let r = admin()
+            .await
+            .query_one(
+                "SELECT fcm_token IS NOT NULL, last_login_employee_id IS NOT NULL, app_version_code IS NOT NULL, \
+                 watchdog_running IS NOT NULL FROM alc_api.devices WHERE id = $1",
+                &[&d],
+            )
+            .await
+            .unwrap();
+        [0, 1, 2, 3].map(|i| r.get::<_, bool>(i))
+    };
+    for (path, body) in &cases {
+        let got = call(&app, "PUT", path, Some(other), Some(body.clone())).await;
+        assert_eq!(got.status, 404, "{path}");
+        // UUID でないヘッダも、端末のテナントと違うので 404
+        let bad = [("X-Tenant-ID", "not-a-uuid")];
+        let got = support::call_with(&app, "PUT", path, None, &bad, Some(body.clone())).await;
+        assert_eq!(got.status, 404, "{path}");
+    }
+    assert_eq!(written().await, [false; 4]);
+    for (path, body) in &cases {
+        let got = call(&app, "PUT", path, Some(t), Some(body.clone())).await;
+        assert_eq!(got.status, 204, "{path}");
+    }
+    assert_eq!(written().await, [true; 4]);
+    assert!(app.logs().is_empty());
+}
+
 /// 内部の口: 有効な端末だけテナントを返す (停止中・無い端末は 404)
 #[tokio::test]
 async fn pairing_tenant() {

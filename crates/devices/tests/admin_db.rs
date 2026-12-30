@@ -412,7 +412,7 @@ async fn manage_devices() {
         vec![json!(b), json!(a)]
     );
     let r = &rows[0];
-    assert_eq!(r.as_object().unwrap().len(), 29);
+    assert_eq!(r.as_object().unwrap().len(), 30);
     assert_eq!(
         (
             r["status"].clone(),
@@ -432,6 +432,7 @@ async fn manage_devices() {
         ),
         (json!(false), json!(true), json!(false))
     );
+    assert_eq!(r["seat_alarm_enabled"], json!(false));
 
     // 停止 → 二度目は 404 → 再開 → 二度目は 404
     let post = |path: String| {
@@ -485,7 +486,7 @@ async fn manage_devices() {
     assert_eq!(request_row(pending).await.0, "rejected");
     assert_eq!(request_row(foreign_req).await.0, "pending");
 
-    // 着信の設定 (always_on・bp_enabled は null なら変えない)
+    // 着信の設定 (always_on・bp_enabled・seat_alarm_enabled は null なら変えない)
     let put = |id: Uuid, body: Value| {
         let app = &app;
         async move {
@@ -504,7 +505,7 @@ async fn manage_devices() {
     assert_eq!(
         put(
             a,
-            json!({ "call_enabled": true, "call_schedule": schedule, "bp_enabled": true })
+            json!({ "call_enabled": true, "call_schedule": schedule, "bp_enabled": true, "seat_alarm_enabled": true })
         )
         .await,
         204
@@ -520,7 +521,7 @@ async fn manage_devices() {
     assert_eq!(put(foreign, json!({ "call_enabled": true })).await, 404);
     let r = admin()
         .await
-        .query_one("SELECT call_enabled, call_schedule, always_on, bp_enabled FROM alc_api.devices WHERE id = $1", &[&a])
+        .query_one("SELECT call_enabled, call_schedule, always_on, bp_enabled, seat_alarm_enabled FROM alc_api.devices WHERE id = $1", &[&a])
         .await
         .unwrap();
     assert_eq!(
@@ -530,8 +531,31 @@ async fn manage_devices() {
             r.get::<_, bool>(2),
             r.get::<_, bool>(3)
         ),
-        (true, Some(schedule), false, true)
+        (true, Some(schedule.clone()), false, true)
     );
+    assert!(r.get::<_, bool>(4));
+    // 一覧に出る。false を渡せば外れる
+    let seat_alarm = || async {
+        let list = call(&app, "GET", "/api/devices", Some(t), None)
+            .await
+            .json();
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == json!(a))
+            .unwrap()["seat_alarm_enabled"]
+            .clone()
+    };
+    assert_eq!(seat_alarm().await, json!(true));
+    assert_eq!(
+        put(
+            a,
+            json!({ "call_enabled": true, "call_schedule": schedule, "seat_alarm_enabled": false })
+        )
+        .await,
+        204
+    );
+    assert_eq!(seat_alarm().await, json!(false));
 
     // 削除
     let del = |id: Uuid| {

@@ -59,7 +59,17 @@ impl fmt::Display for FcmError {
 
 /// 1 端末への data-only の送信 (Workers では [`FcmV1`]、テストは偽物)
 pub trait FcmSend: Send + Sync {
-    fn send<'a>(&'a self, token: &'a str, data: Data) -> BoxFuture<'a, Result<(), FcmError>>;
+    /// `ttl_secs` は端末が圏外のときに FCM が預かる秒数 (None なら `android.ttl` を付けない = FCM の既定)
+    fn send_with_ttl<'a>(
+        &'a self,
+        token: &'a str,
+        data: Data,
+        ttl_secs: Option<u32>,
+    ) -> BoxFuture<'a, Result<(), FcmError>>;
+
+    fn send<'a>(&'a self, token: &'a str, data: Data) -> BoxFuture<'a, Result<(), FcmError>> {
+        self.send_with_ttl(token, data, None)
+    }
 }
 
 pub type SharedFcm = Arc<dyn FcmSend>;
@@ -205,15 +215,24 @@ impl FcmV1 {
 }
 
 impl FcmSend for FcmV1 {
-    fn send<'a>(&'a self, token: &'a str, data: Data) -> BoxFuture<'a, Result<(), FcmError>> {
+    fn send_with_ttl<'a>(
+        &'a self,
+        token: &'a str,
+        data: Data,
+        ttl_secs: Option<u32>,
+    ) -> BoxFuture<'a, Result<(), FcmError>> {
         Box::pin(async move {
             let access_token = self.access_token().await?;
             let url = format!(
                 "{}/v1/projects/{}/messages:send",
                 self.send_base, self.account.project_id
             );
+            let mut android = json!({ "priority": "high" });
+            if let Some(ttl) = ttl_secs {
+                android["ttl"] = json!(format!("{ttl}s"));
+            }
             let body = json!({
-                "message": { "token": token, "data": data, "android": { "priority": "high" } }
+                "message": { "token": token, "data": data, "android": android }
             })
             .to_string();
             let headers = vec![
@@ -436,10 +455,21 @@ mod tests {
                 ("Content-Type", "application/json".to_owned()),
             ]
         );
-        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        // ttl を渡さない送信の本文は、文字列ごと固定する
         assert_eq!(
             body,
-            json!({ "message": { "token": "tok-a", "data": { "type": "test" }, "android": { "priority": "high" } } })
+            r#"{"message":{"android":{"priority":"high"},"data":{"type":"test"},"token":"tok-a"}}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn ttl_is_sent_in_seconds() {
+        let http = FakeHttp::with(vec![Ok(TOKEN_OK), Ok((200, "{}"))]);
+        let s = sender(http.clone());
+        assert_eq!(s.send_with_ttl("tok-a", data(), Some(3600)).await, Ok(()));
+        assert_eq!(
+            http.seen.lock().unwrap()[1].2,
+            r#"{"message":{"android":{"priority":"high","ttl":"3600s"},"data":{"type":"test"},"token":"tok-a"}}"#
         );
     }
 

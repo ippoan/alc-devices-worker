@@ -16,16 +16,25 @@ use uuid::Uuid;
 
 const SECRET: &str = "test-internal-secret";
 
-/// 偽の送信。送った (token, data) を覚え、token が `bad-` で始まれば失敗する
+/// 偽の送信。送った (token, data, ttl) を覚える。token が `bad-` で始まれば毎回、`flaky-` で始まれば最初の 1 回だけ失敗する
 #[derive(Default)]
 struct FakeFcm {
-    sent: StdMutex<Vec<(String, Data)>>,
+    sent: StdMutex<Vec<(String, Data, Option<u32>)>>,
 }
 
 impl FcmSend for FakeFcm {
-    fn send<'a>(&'a self, token: &'a str, data: Data) -> BoxFuture<'a, Result<(), FcmError>> {
-        self.sent.lock().unwrap().push((token.to_owned(), data));
-        let result = if token.starts_with("bad-") {
+    fn send_with_ttl<'a>(
+        &'a self,
+        token: &'a str,
+        data: Data,
+        ttl_secs: Option<u32>,
+    ) -> BoxFuture<'a, Result<(), FcmError>> {
+        let first = self.to(token).is_empty();
+        self.sent
+            .lock()
+            .unwrap()
+            .push((token.to_owned(), data, ttl_secs));
+        let result = if token.starts_with("bad-") || (first && token.starts_with("flaky-")) {
             Err(FcmError::Send("FCM API returned 404".to_owned()))
         } else {
             Ok(())
@@ -41,8 +50,19 @@ impl FakeFcm {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(t, _)| t == token)
-            .map(|(_, d)| d.clone())
+            .filter(|(t, _, _)| t == token)
+            .map(|(_, d, _)| d.clone())
+            .collect()
+    }
+
+    /// `token` への送信の ttl
+    fn ttls(&self, token: &str) -> Vec<Option<u32>> {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _, _)| t == token)
+            .map(|(_, _, ttl)| *ttl)
             .collect()
     }
 }
@@ -60,6 +80,7 @@ struct Dev<'a> {
     schedule: Option<Value>,
     is_dev: bool,
     version: Option<i32>,
+    seat_alarm: bool,
 }
 
 impl Default for Dev<'_> {
@@ -72,6 +93,7 @@ impl Default for Dev<'_> {
             schedule: None,
             is_dev: false,
             version: None,
+            seat_alarm: false,
         }
     }
 }
@@ -86,9 +108,10 @@ async fn device(tenant: Uuid, d: Dev<'_>) -> Uuid {
         .await
         .query_one(
             "INSERT INTO alc_api.devices (tenant_id, device_name, status, fcm_token, call_enabled, call_schedule, \
-             is_dev_device, app_version_code) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+             is_dev_device, app_version_code, seat_alarm_enabled) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
             &[
                 &tenant, &d.name, &d.status, &d.token, &d.call_enabled, &d.schedule, &d.is_dev, &d.version,
+                &d.seat_alarm,
             ],
         )
         .await
@@ -113,7 +136,7 @@ fn ts() -> String {
     NOW_MS.to_string()
 }
 
-/// 内部の 3 口: 設定が無ければ 503・違えば 401。FCM が無ければ 503 (OTA の dev だけは 0 件の 200 = rust と同じ)
+/// 内部の 4 口: 設定が無ければ 503・違えば 401。FCM が無ければ 503 (OTA の dev だけは 0 件の 200 = rust と同じ)
 #[tokio::test]
 async fn internal_secret_and_missing_fcm() {
     let t = tenant().await;
@@ -130,8 +153,10 @@ async fn internal_secret_and_missing_fcm() {
         "/api/devices/fcm-notify-call",
         "/api/devices/test-fcm-all-exclude",
         "/api/devices/trigger-update-dev",
+        "/api/devices/seat-alarm-notify",
     ];
-    let body = json!({ "room_ids": ["r1"] });
+    // どの口の本文としても読めるもの
+    let body = json!({ "room_ids": ["r1"], "tenant_id": t, "seat_id": "alarm-0", "active": true, "at": 1 });
     let fcm = Arc::new(FakeFcm::default());
     let no_secret = app_with(Some(fcm.clone()), None).await;
     let with_secret = app_with(Some(fcm.clone()), Some(SECRET)).await;
@@ -161,7 +186,7 @@ async fn internal_secret_and_missing_fcm() {
     assert!(fcm.sent.lock().unwrap().is_empty());
 
     let no_fcm = app_with(None, Some(SECRET)).await;
-    for uri in &uris[..2] {
+    for uri in [uris[0], uris[1], uris[3]] {
         assert_eq!(
             post(&no_fcm, uri, None, Some(SECRET), body.clone())
                 .await
@@ -188,6 +213,16 @@ async fn internal_secret_and_missing_fcm() {
     for (uri, tenant_id, b) in [
         (format!("/api/devices/{d}/test-fcm"), Some(t), json!({})),
         ("/api/devices/test-fcm-all".to_owned(), Some(t), json!({})),
+        (
+            format!("/api/devices/{d}/seat-alarm-test"),
+            Some(t),
+            json!({}),
+        ),
+        (
+            "/api/devices/seat-alarm-stop".to_owned(),
+            Some(t),
+            json!({}),
+        ),
         ("/api/devices/trigger-update".to_owned(), Some(t), json!({})),
         (
             "/api/devices/fcm-dismiss-test".to_owned(),
@@ -726,6 +761,15 @@ async fn call_settings_notifies_the_device() {
         }
     };
     assert_eq!(put(ok_id, json!({ "call_enabled": true })).await, 204);
+    // 席の警報の印は端末が読まないので、知らせない
+    assert_eq!(
+        put(
+            ok_id,
+            json!({ "call_enabled": true, "seat_alarm_enabled": true })
+        )
+        .await,
+        204
+    );
     assert!(fcm.to(&ok).is_empty());
     assert_eq!(
         put(ok_id, json!({ "call_enabled": true, "always_on": true })).await,
@@ -769,6 +813,194 @@ async fn call_settings_notifies_the_device() {
     .await;
     assert_eq!(got.status, 204);
     assert_eq!(fcm.to(&ok).len(), 2);
+}
+
+/// 席の警報の data
+fn alarm(action: &str, seat_id: &str, label: Option<&str>, at: i64) -> Data {
+    let mut d = Data::from([
+        ("type".to_owned(), "seat_alarm".to_owned()),
+        ("action".to_owned(), action.to_owned()),
+        ("seat_id".to_owned(), seat_id.to_owned()),
+        ("at".to_owned(), at.to_string()),
+    ]);
+    if let Some(l) = label {
+        d.insert("label".to_owned(), l.to_owned());
+    }
+    d
+}
+
+/// 席の警報の携帯の組: (token, 印, 状態)。token の頭で偽の送信の成否が決まる
+async fn alarm_devices(t: Uuid, rows: &[(&String, bool, &str)]) {
+    for (token, seat_alarm, status) in rows {
+        device(
+            t,
+            Dev {
+                token: Some((*token).clone()),
+                seat_alarm: *seat_alarm,
+                status,
+                ..Dev::default()
+            },
+        )
+        .await;
+    }
+}
+
+/// 席の警報 (内部): 開始は印の在る携帯だけ、停止は印を外した携帯にも。ほかのテナント・停止中の端末には送らない。
+/// 失敗した携帯にはその場で 1 回だけ送り直す。`at` は呼び手の値をそのまま渡す
+#[tokio::test]
+async fn seat_alarm_notify_targets_the_tenant() {
+    let (t, other) = (tenant().await, tenant().await);
+    let fcm = Arc::new(FakeFcm::default());
+    let app = app_with(Some(fcm.clone()), Some(SECRET)).await;
+    let (on, flaky, bad) = (tok("on-"), tok("flaky-"), tok("bad-"));
+    let (off, disabled, foreign) = (tok("off-"), tok("dis-"), tok("fx-"));
+    alarm_devices(
+        t,
+        &[
+            (&on, true, "active"),
+            (&flaky, true, "active"),
+            (&bad, true, "active"),
+            (&off, false, "active"),
+            (&disabled, true, "disabled"),
+        ],
+    )
+    .await;
+    alarm_devices(other, &[(&foreign, true, "active")]).await;
+    // 印は在るが token の無い携帯は数えない
+    device(
+        t,
+        Dev {
+            seat_alarm: true,
+            ..Dev::default()
+        },
+    )
+    .await;
+    let notify = |body: Value| {
+        let app = &app;
+        async move {
+            let got = post(
+                app,
+                "/api/devices/seat-alarm-notify",
+                None,
+                Some(SECRET),
+                body,
+            )
+            .await;
+            assert_eq!(got.status, 200);
+            got.json()
+        }
+    };
+
+    let at = NOW_MS - 12_345;
+    let got = notify(json!({
+        "tenant_id": t, "seat_id": "alarm-0011", "label": "本社の席", "active": true, "at": at,
+    }))
+    .await;
+    assert_eq!(got, json!({ "sent": 2, "errors": 1 }));
+    let start = alarm("start", "alarm-0011", Some("本社の席"), at);
+    assert_eq!(fcm.to(&on), vec![start.clone()]);
+    assert_eq!(fcm.to(&flaky), vec![start.clone(), start.clone()]);
+    assert_eq!(fcm.to(&bad), vec![start.clone(), start]);
+    assert_eq!(fcm.ttls(&on), vec![Some(3600)]);
+    assert!(fcm.to(&off).is_empty(), "印の無い携帯に開始を送らない");
+
+    // 停止: 印の無い携帯にも送る。label は送らない
+    let got = notify(json!({
+        "tenant_id": t, "seat_id": "alarm-0011", "label": "本社の席", "active": false, "at": at + 1,
+    }))
+    .await;
+    assert_eq!(got, json!({ "sent": 3, "errors": 1 }));
+    let stop = alarm("stop", "alarm-0011", None, at + 1);
+    assert_eq!(fcm.to(&off), vec![stop.clone()]);
+    assert_eq!(fcm.to(&on).last(), Some(&stop));
+    assert_eq!(fcm.ttls(&on), vec![Some(3600), Some(86_400)]);
+
+    // 名前が無ければ決まった名前で鳴らす
+    let got =
+        notify(json!({ "tenant_id": t, "seat_id": "alarm-0011", "active": true, "at": at + 2 }));
+    assert_eq!(got.await["errors"], 1);
+    assert_eq!(
+        fcm.to(&on).last(),
+        Some(&alarm("start", "alarm-0011", Some("点呼の席"), at + 2))
+    );
+
+    for none in [&disabled, &foreign] {
+        assert!(fcm.to(none).is_empty());
+    }
+    assert_eq!(
+        app.logs(),
+        vec![
+            "devices: seat alarm start sent=2 errors=1",
+            "devices: seat alarm stop sent=3 errors=1",
+            "devices: seat alarm start sent=2 errors=1",
+        ]
+    );
+}
+
+/// 席の警報 (管理画面): 試しは 1 台だけ (印は見ない)、全部止めるはテナントの携帯すべて。`at` は worker の時計
+#[tokio::test]
+async fn seat_alarm_test_and_stop_all() {
+    let (t, other) = (tenant().await, tenant().await);
+    let fcm = Arc::new(FakeFcm::default());
+    let app = app_with(Some(fcm.clone()), None).await;
+    let (one, bad, peer, foreign) = (tok("one-"), tok("bad-"), tok("peer-"), tok("fx-"));
+    let mut ids = Vec::new();
+    for token in [Some(&one), Some(&bad), None] {
+        let d = Dev {
+            token: token.cloned(),
+            ..Dev::default()
+        };
+        ids.push(device(t, d).await);
+    }
+    alarm_devices(t, &[(&peer, true, "active")]).await;
+    alarm_devices(other, &[(&foreign, true, "active")]).await;
+    let test = |id: Uuid, tenant_id: Uuid| {
+        let app = &app;
+        async move {
+            let uri = format!("/api/devices/{id}/seat-alarm-test");
+            post(app, &uri, Some(tenant_id), None, json!({})).await
+        }
+    };
+
+    let got = test(ids[0], t).await;
+    assert_eq!((got.status, got.json()), (200, json!({ "success": true })));
+    assert_eq!(
+        fcm.to(&one),
+        vec![alarm("start", "test", Some("警報の試し"), NOW_MS)]
+    );
+    assert_eq!(fcm.ttls(&one), vec![Some(3600)]);
+    assert_eq!(fcm.sent.lock().unwrap().len(), 1, "ほかの携帯は鳴らさない");
+    let got = test(ids[1], t).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (
+            200,
+            json!({ "success": false, "error": "FCM send error: FCM API returned 404" })
+        )
+    );
+    assert_eq!(fcm.to(&bad).len(), 2);
+    assert_eq!(test(ids[2], t).await.status, 400);
+    assert_eq!(test(ids[0], other).await.status, 404);
+
+    let stop_all = "/api/devices/seat-alarm-stop";
+    assert_eq!(
+        post(&app, stop_all, None, None, json!({})).await.status,
+        401
+    );
+    let got = post(&app, stop_all, Some(t), None, json!({})).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (200, json!({ "sent": 2, "errors": 1 }))
+    );
+    let stop = alarm("stop", "*", None, NOW_MS);
+    assert_eq!(fcm.to(&peer), vec![stop.clone()]);
+    assert_eq!(fcm.to(&one).last(), Some(&stop));
+    assert_eq!(fcm.ttls(&peer), vec![Some(86_400)]);
+    assert!(fcm.to(&foreign).is_empty());
+    assert_eq!(
+        app.logs(),
+        vec!["devices: seat alarm stop all sent=2 errors=1"]
+    );
 }
 
 /// (uri, テナント, X-Internal-Secret, 本文, ログの段の名前)
@@ -840,6 +1072,34 @@ async fn db_failures_are_500_with_fixed_logs() {
             None,
             json!({}),
             "trigger update",
+        ),
+        (
+            "/api/devices/seat-alarm-notify".into(),
+            None,
+            Some(SECRET),
+            json!({ "tenant_id": t, "seat_id": "alarm-0", "active": true, "at": 1 }),
+            "seat alarm start",
+        ),
+        (
+            "/api/devices/seat-alarm-notify".into(),
+            None,
+            Some(SECRET),
+            json!({ "tenant_id": t, "seat_id": "alarm-0", "active": false, "at": 1 }),
+            "seat alarm stop",
+        ),
+        (
+            format!("/api/devices/{id}/seat-alarm-test"),
+            Some(t),
+            None,
+            json!({}),
+            "seat alarm test",
+        ),
+        (
+            "/api/devices/seat-alarm-stop".into(),
+            Some(t),
+            None,
+            json!({}),
+            "seat alarm stop all",
         ),
     ];
     for (uri, tenant_id, secret, body, stage) in cases {
