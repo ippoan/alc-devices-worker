@@ -1,13 +1,17 @@
-//! 席の警報を携帯へ送った記録 (migration 303 の `seat_alarm_deliveries`。Refs ippoan/alc-app#1340)。
+//! 席の警報と IT点呼の呼び出しを携帯へ送った記録 (migration 303・304 の `seat_alarm_deliveries`。Refs ippoan/alc-app#1340)。
 //!
-//! 送るのは [`crate::notify`]。携帯 1 台に 1 回送るごとに、送る直前に行を作り ([`begin`])、その id を FCM の data
-//! (`delivery_id`) に入れて送り、FCM が受け付けたかを書く ([`finish`])。**記録に失敗しても警報は止めない** (ログに残すだけ)。
+//! 送るのは [`crate::notify`]。携帯 1 台に 1 回送るごとに 1 行で、送る直前に行を作り ([`begin`]。何台でも 1 回の INSERT)、
+//! その id を FCM の data (`delivery_id`) に入れて送り、FCM が受け付けたかを書く ([`finish`])。
+//! **記録に失敗しても送信は止めない** (ログに残すだけ)。
 //!
 //! 口 (どちらも `X-Tenant-ID` 必須):
-//! - `PUT /devices/seat-alarm-receipt` — 携帯からの「届いた」「止めた」(204。行が端末・テナントと合わなければ 404)
-//! - `GET /devices/seat-alarm-deliveries?limit=50` — 記録の一覧 (送った時刻の新しい順)
+//! - `PUT /devices/seat-alarm-receipt` — 携帯からの「届いた」「止めた」と、呼び出しの結果 (204。行が端末・テナント・種類と
+//!   合わなければ 404)
+//! - `GET /devices/seat-alarm-deliveries?limit=50` — 記録の一覧 (種類ごとに新しい `limit` 件を、送った時刻の新しい順に)
 //!
 //! 時刻は worker の時計で決める。携帯は出来事からの経過 (`elapsed_ms`) だけを送り、携帯の時計のずれを持ち込まない。
+
+use std::collections::HashMap;
 
 use alc_core_wasm::TenantId;
 use alc_worker_db::{PgClient, TxOutput};
@@ -24,16 +28,18 @@ use uuid::Uuid;
 use crate::AppState;
 
 pub mod sql {
-    /// 送る直前に作る行 → id。時刻は unix ms。$1 tenant_id / $2 device_id / $3 seat_id / $4 label / $5 action / $6 at / $7 sent_at
+    /// 送る直前に、端末ごとに作る行 → (device_id, id)。時刻は unix ms。
+    /// $1 tenant_id / $2 端末の ID の配列 / $3 kind / $4 seat_id / $5 label / $6 action / $7 at / $8 sent_at
     pub const BEGIN: &str = "INSERT INTO alc_api.seat_alarm_deliveries \
-         (tenant_id, device_id, seat_id, label, action, at, sent_at) \
-         VALUES ($1, $2, $3, $4, $5, 'epoch'::timestamptz + $6 * INTERVAL '1 millisecond', \
-                 'epoch'::timestamptz + $7 * INTERVAL '1 millisecond') \
-         RETURNING id";
+         (tenant_id, device_id, kind, seat_id, label, action, at, sent_at) \
+         SELECT $1, d, $3, $4, $5, $6, 'epoch'::timestamptz + $7 * INTERVAL '1 millisecond', \
+                'epoch'::timestamptz + $8 * INTERVAL '1 millisecond' \
+           FROM unnest($2) d \
+         RETURNING device_id, id";
 
-    /// FCM が受け付けたか。$1 tenant_id / $2 id / $3 sent_ok
-    pub const FINISH: &str =
-        "UPDATE alc_api.seat_alarm_deliveries SET sent_ok = $3 WHERE tenant_id = $1 AND id = $2";
+    /// FCM が受け付けたか。$1 tenant_id / $2 送った id の配列 / $3 そのうち受け付けた id の配列
+    pub const FINISH: &str = "UPDATE alc_api.seat_alarm_deliveries SET sent_ok = (id = ANY($3)) \
+          WHERE tenant_id = $1 AND id = ANY($2)";
 
     /// 届いた (最初の 1 回だけ書く)。$1 tenant_id / $2 id / $3 device_id / $4 時刻 (unix ms) / $5 優先度
     pub const RECEIVED: &str = "UPDATE alc_api.seat_alarm_deliveries \
@@ -44,21 +50,36 @@ pub mod sql {
     /// 「止める」を押した (最初の 1 回だけ書く)。$1 tenant_id / $2 id / $3 device_id / $4 時刻 (unix ms)
     pub const STOPPED: &str = "UPDATE alc_api.seat_alarm_deliveries \
             SET stopped_at = COALESCE(stopped_at, 'epoch'::timestamptz + $4 * INTERVAL '1 millisecond') \
-          WHERE tenant_id = $1 AND id = $2 AND device_id = $3";
+          WHERE tenant_id = $1 AND id = $2 AND device_id = $3 AND kind = 'seat_alarm'";
 
-    /// 一覧 (送った時刻の新しい順)。$1 tenant_id / $2 件数
+    /// 呼び出しの結果と、終わった時刻 (最初の 1 回だけ書く)。警報の行には書かない。
+    /// $1 tenant_id / $2 id / $3 device_id / $4 時刻 (unix ms) / $5 結果
+    pub const RESULT: &str = "UPDATE alc_api.seat_alarm_deliveries \
+            SET result = COALESCE(result, $5), \
+                stopped_at = COALESCE(stopped_at, 'epoch'::timestamptz + $4 * INTERVAL '1 millisecond') \
+          WHERE tenant_id = $1 AND id = $2 AND device_id = $3 AND kind = 'call'";
+
+    /// 一覧 (種類ごとに新しい $2 件。並びは送った時刻の新しい順)。$1 tenant_id / $2 種類ごとの件数
     pub const LIST: &str =
-        "SELECT s.id, s.device_id, d.device_name, s.seat_id, s.label, s.action, s.at, s.sent_at, \
-                s.sent_ok, s.received_at, s.priority, s.stopped_at \
-           FROM alc_api.seat_alarm_deliveries s \
+        "SELECT s.id, s.device_id, d.device_name, s.kind, s.seat_id, s.label, s.action, s.at, s.sent_at, \
+                s.sent_ok, s.received_at, s.priority, s.stopped_at, s.result \
+           FROM unnest(ARRAY['seat_alarm', 'call']) k(kind) \
+          CROSS JOIN LATERAL (SELECT * FROM alc_api.seat_alarm_deliveries x \
+                               WHERE x.tenant_id = $1 AND x.kind = k.kind \
+                               ORDER BY x.sent_at DESC, x.id LIMIT $2) s \
            JOIN alc_api.devices d ON d.tenant_id = s.tenant_id AND d.id = s.device_id \
-          WHERE s.tenant_id = $1 ORDER BY s.sent_at DESC, s.id LIMIT $2";
+          ORDER BY s.sent_at DESC, s.id";
 }
 
-/// 送る 1 通 (時刻は unix ms)
+/// 席の警報の行の種類
+pub const KIND_SEAT_ALARM: &str = "seat_alarm";
+/// IT点呼の呼び出しの行の種類
+pub const KIND_CALL: &str = "call";
+
+/// 送る 1 通 (時刻は unix ms)。端末ごとに 1 行になる
 #[derive(Debug, Clone)]
 pub struct NewDelivery {
-    pub device_id: Uuid,
+    pub kind: &'static str,
     pub seat_id: String,
     pub label: Option<String>,
     pub action: &'static str,
@@ -72,6 +93,7 @@ pub struct Delivery {
     pub id: Uuid,
     pub device_id: Uuid,
     pub device_name: String,
+    pub kind: String,
     pub seat_id: String,
     pub label: Option<String>,
     pub action: String,
@@ -81,25 +103,33 @@ pub struct Delivery {
     pub received_at: Option<DateTime<Utc>>,
     pub priority: Option<String>,
     pub stopped_at: Option<DateTime<Utc>>,
+    pub result: Option<String>,
 }
 
 impl TxOutput for Delivery {}
 
 // --- DB ---
 
-async fn insert(pg: &mut PgClient, tenant_id: Uuid, new: NewDelivery) -> Result<Uuid, Error> {
+async fn insert(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    device_ids: Vec<Uuid>,
+    new: NewDelivery,
+) -> Result<Vec<(Uuid, Uuid)>, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
-            let p: [(&(dyn ToSql + Sync), Type); 7] = [
+            let p: [(&(dyn ToSql + Sync), Type); 8] = [
                 (&tenant_id, Type::UUID),
-                (&new.device_id, Type::UUID),
+                (&device_ids, Type::UUID_ARRAY),
+                (&new.kind, Type::TEXT),
                 (&new.seat_id, Type::TEXT),
                 (&new.label, Type::TEXT),
                 (&new.action, Type::TEXT),
                 (&new.at, Type::INT8),
                 (&new.sent_at, Type::INT8),
             ];
-            Ok(tx.query_typed_one(sql::BEGIN, &p).await?.get(0))
+            let rows = tx.query_typed(sql::BEGIN, &p).await?;
+            Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
         })
     })
     .await
@@ -108,15 +138,15 @@ async fn insert(pg: &mut PgClient, tenant_id: Uuid, new: NewDelivery) -> Result<
 async fn set_sent_ok(
     pg: &mut PgClient,
     tenant_id: Uuid,
-    id: Uuid,
-    sent_ok: bool,
+    ids: Vec<Uuid>,
+    accepted: Vec<Uuid>,
 ) -> Result<u64, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let p: [(&(dyn ToSql + Sync), Type); 3] = [
                 (&tenant_id, Type::UUID),
-                (&id, Type::UUID),
-                (&sent_ok, Type::BOOL),
+                (&ids, Type::UUID_ARRAY),
+                (&accepted, Type::UUID_ARRAY),
             ];
             tx.execute_typed(sql::FINISH, &p).await
         })
@@ -143,12 +173,17 @@ async fn apply_receipt(
                 (&body.device_id, Type::UUID),
                 (&happened_at, Type::INT8),
             ];
+            let result = body.event.call_result();
             let statement = match body.event {
                 ReceiptEvent::Received => {
                     p.push((&priority, Type::TEXT));
                     sql::RECEIVED
                 }
                 ReceiptEvent::Stopped => sql::STOPPED,
+                _ => {
+                    p.push((&result, Type::TEXT));
+                    sql::RESULT
+                }
             };
             Ok(tx.execute_typed(statement, &p).await? > 0)
         })
@@ -168,15 +203,17 @@ pub async fn list(pg: &mut PgClient, tenant_id: Uuid, limit: i64) -> Result<Vec<
                     id: r.get(0),
                     device_id: r.get(1),
                     device_name: r.get(2),
-                    seat_id: r.get(3),
-                    label: r.get(4),
-                    action: r.get(5),
-                    at: r.get(6),
-                    sent_at: r.get(7),
-                    sent_ok: r.get(8),
-                    received_at: r.get(9),
-                    priority: r.get(10),
-                    stopped_at: r.get(11),
+                    kind: r.get(3),
+                    seat_id: r.get(4),
+                    label: r.get(5),
+                    action: r.get(6),
+                    at: r.get(7),
+                    sent_at: r.get(8),
+                    sent_ok: r.get(9),
+                    received_at: r.get(10),
+                    priority: r.get(11),
+                    stopped_at: r.get(12),
+                    result: r.get(13),
                 })
                 .collect())
         })
@@ -193,16 +230,37 @@ fn recorded<T>(state: &AppState, result: Result<T, Error>) -> Option<T> {
         .ok()
 }
 
-/// 送る直前の行を作り、id を返す。作れなければ None (`delivery_id` 無しで送る)
-pub(crate) async fn begin(state: &AppState, tenant_id: Uuid, new: NewDelivery) -> Option<Uuid> {
+/// 送る直前の行を端末ごとに作り、端末 → 行の id を返す (送る相手が無ければ DB に触らない)。
+/// 作れなければ空 (`delivery_id` 無しで送る)
+pub(crate) async fn begin(
+    state: &AppState,
+    tenant_id: Uuid,
+    device_ids: Vec<Uuid>,
+    new: NewDelivery,
+) -> HashMap<Uuid, Uuid> {
+    if device_ids.is_empty() {
+        return HashMap::new();
+    }
     let mut pg = state.pg.lock().await;
-    recorded(state, insert(&mut pg, tenant_id, new).await)
+    let rows = insert(&mut pg, tenant_id, device_ids, new).await;
+    recorded(state, rows)
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
 }
 
-/// FCM が受け付けたかを書く
-pub(crate) async fn finish(state: &AppState, tenant_id: Uuid, id: Uuid, sent_ok: bool) {
+/// 送った行 (`(行の id, FCM が受け付けたか)`) の結果を書く
+pub(crate) async fn finish(state: &AppState, tenant_id: Uuid, sent: Vec<(Uuid, bool)>) {
+    if sent.is_empty() {
+        return;
+    }
+    let ids = sent.iter().map(|(id, _)| *id).collect();
+    let accepted = sent.iter().filter(|(_, ok)| *ok).map(|(id, _)| *id);
     let mut pg = state.pg.lock().await;
-    recorded(state, set_sent_ok(&mut pg, tenant_id, id, sent_ok).await);
+    recorded(
+        state,
+        set_sent_ok(&mut pg, tenant_id, ids, accepted.collect()).await,
+    );
 }
 
 // --- 口 ---
@@ -216,8 +274,34 @@ pub fn tenant_router() -> Router<AppState> {
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptEvent {
+    /// 届いた (警報・呼び出しの両方)
     Received,
+    /// 「止める」を押した (警報だけ)
     Stopped,
+    /// 呼び出しの結果: この携帯で出た
+    Answered,
+    /// 呼び出しの結果: ほかの端末が出た
+    AnsweredElsewhere,
+    /// 呼び出しの結果: 拒否した
+    Rejected,
+    /// 呼び出しの結果: 出ないまま鳴り終えた
+    Missed,
+    /// 呼び出しの結果: 相手が切った
+    Gone,
+}
+
+impl ReceiptEvent {
+    /// 呼び出しの結果として書く値 (結果でなければ None)
+    fn call_result(self) -> Option<&'static str> {
+        match self {
+            Self::Received | Self::Stopped => None,
+            Self::Answered => Some("answered"),
+            Self::AnsweredElsewhere => Some("answered_elsewhere"),
+            Self::Rejected => Some("rejected"),
+            Self::Missed => Some("missed"),
+            Self::Gone => Some("gone"),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

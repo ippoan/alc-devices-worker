@@ -1122,10 +1122,10 @@ async fn seat_alarm_deliveries_are_recorded() {
         assert_eq!(
             row,
             &json!({
-                "id": delivery_id(token), "device_id": id, "device_name": name, "seat_id": "alarm-0011",
+                "id": delivery_id(token), "device_id": id, "device_name": name, "kind": "seat_alarm", "seat_id": "alarm-0011",
                 "label": "本社の席", "action": "start", "at": "2026-10-28T01:28:59.999Z",
                 "sent_at": "2026-10-28T01:30:00Z", "sent_ok": ok, "received_at": null, "priority": null,
-                "stopped_at": null,
+                "stopped_at": null, "result": null,
             })
         );
     }
@@ -1291,6 +1291,318 @@ async fn seat_alarm_receipts() {
     let logs = broken.logs();
     assert!(logs[0].starts_with("devices: seat alarm receipt failed: db ("));
     assert!(logs[1].starts_with("devices: seat alarm deliveries failed: db ("));
+}
+
+const NOTIFY_CALL: &str = "/api/devices/fcm-notify-call";
+
+/// 着信を受ける端末
+async fn phone(tenant_id: Uuid, token: &str) -> Uuid {
+    let d = Dev {
+        token: Some(token.to_owned()),
+        ..Dev::default()
+    };
+    device(tenant_id, d).await
+}
+
+/// 呼び出しの記録: `new_room_id` の部屋と同じテナントの、実際に送った端末だけ。呼び出すたびに別の行になる。
+/// ほかのテナントの端末には、別の部屋が在っても無くても、行も `delivery_id` も `delivery_room_id` も渡らない
+#[tokio::test]
+async fn calls_are_recorded_only_for_the_tenant_of_the_new_room() {
+    let (a, b, c) = (tenant().await, tenant().await, tenant().await);
+    let fcm = Arc::new(FakeFcm::default());
+    let app = app_with(Some(fcm.clone()), Some(SECRET)).await;
+    let tokens = [
+        tok("a-"),
+        tok("bad-"),
+        tok("off-"),
+        tok("ex-"),
+        tok("b-"),
+        tok("c-"),
+    ];
+    let [ok, bad, off, ex, other, roomless] = &tokens;
+    let (ok_id, bad_id) = (phone(a, ok).await, phone(a, bad).await);
+    let off_dev = Dev {
+        token: Some(off.clone()),
+        call_enabled: false,
+        ..Dev::default()
+    };
+    device(a, off_dev).await;
+    let ex_id = phone(a, ex).await;
+    phone(b, other).await;
+    phone(c, roomless).await;
+    let body = |new_room: Option<&str>| {
+        json!({
+            "rooms": [
+                { "room_id": "b1", "tenant_id": b },
+                { "room_id": "a1", "tenant_id": a },
+                { "room_id": "a2", "tenant_id": a },
+            ],
+            "exclude_device_ids": [ex_id.to_string()],
+            "new_room_id": new_room,
+        })
+    };
+    let call = |body: Value| {
+        let app = &app;
+        async move { post(app, NOTIFY_CALL, None, Some(SECRET), body).await }
+    };
+    // 同じ部屋の 2 回の呼び出し
+    for _ in 0..2 {
+        let got = call(body(Some("a2"))).await;
+        assert_eq!(
+            (got.status, got.json()),
+            (200, json!({ "sent": 2, "skipped": 2, "errors": 1 }))
+        );
+    }
+
+    let rows = deliveries(&app, a, "").await;
+    assert_eq!(rows.len(), 4);
+    for (id, token, sent_ok) in [(ok_id, ok, true), (bad_id, bad, false)] {
+        let sent = fcm.to(token);
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[0]["delivery_id"], sent[1]["delivery_id"]);
+        for d in sent {
+            assert_eq!(
+                d,
+                Data::from([
+                    ("type".to_owned(), "incoming_call".to_owned()),
+                    ("room_ids".to_owned(), r#"["a1","a2"]"#.to_owned()),
+                    ("timestamp".to_owned(), ts()),
+                    ("delivery_id".to_owned(), d["delivery_id"].clone()),
+                    ("delivery_room_id".to_owned(), "a2".to_owned()),
+                ])
+            );
+            let row = rows.iter().find(|r| r["id"] == json!(d["delivery_id"]));
+            assert_eq!(
+                row.unwrap(),
+                &json!({
+                    "id": d["delivery_id"], "device_id": id, "device_name": "端末", "kind": "call", "seat_id": "a2",
+                    "label": "IT点呼の呼び出し", "action": "start", "at": "2026-10-28T01:30:00Z",
+                    "sent_at": "2026-10-28T01:30:00Z", "sent_ok": sent_ok, "received_at": null, "priority": null,
+                    "stopped_at": null, "result": null,
+                })
+            );
+        }
+    }
+    // 別の部屋が在るテナント: 今までどおりの data だけ。部屋の無いテナント: 何も送らない
+    let plain = |room_ids: &str| {
+        Data::from([
+            ("type".to_owned(), "incoming_call".to_owned()),
+            ("room_ids".to_owned(), room_ids.to_owned()),
+            ("timestamp".to_owned(), ts()),
+        ])
+    };
+    assert_eq!(fcm.to(other), vec![plain(r#"["b1"]"#); 2]);
+    for none in [off, ex, roomless] {
+        assert!(fcm.to(none).is_empty());
+    }
+
+    // 記録しない: `new_room_id` が無い・`rooms` に無い部屋・`rooms` を渡さない呼び手
+    let old = json!({ "room_ids": ["a1"], "new_room_id": "a1" });
+    for (body, room_ids) in [
+        (body(None), r#"["a1","a2"]"#),
+        (body(Some("a3")), r#"["a1","a2"]"#),
+        (old, r#"["a1"]"#),
+    ] {
+        assert_eq!(call(body).await.status, 200);
+        assert_eq!(fcm.to(ok).last(), Some(&plain(room_ids)));
+    }
+    assert_eq!(deliveries(&app, a, "").await.len(), 4);
+    for tenant_id in [b, c] {
+        assert!(deliveries(&app, tenant_id, "").await.is_empty());
+    }
+    support::assert_logs_clean(&app, &[ok.clone(), ok_id.to_string(), a.to_string()]);
+}
+
+/// 「試す」(1 台・テナントの全端末) も、呼び出しとして残る
+#[tokio::test]
+async fn test_calls_are_recorded() {
+    let t = tenant().await;
+    let fcm = Arc::new(FakeFcm::default());
+    let app = app_with(Some(fcm.clone()), None).await;
+    let (ok, bad) = (tok("ok-"), tok("bad-"));
+    let ids = [phone(t, &ok).await, phone(t, &bad).await];
+    let one = format!("/api/devices/{}/test-fcm", ids[0]);
+    for uri in [one.as_str(), "/api/devices/test-fcm-all"] {
+        assert_eq!(post(&app, uri, Some(t), None, json!({})).await.status, 200);
+    }
+    let rows = deliveries(&app, t, "").await;
+    assert_eq!(rows.len(), 3);
+    for (id, token, count, sent_ok) in [(ids[0], &ok, 2, true), (ids[1], &bad, 1, false)] {
+        let sent = fcm.to(token);
+        assert_eq!(sent.len(), count);
+        for d in sent {
+            let row = rows.iter().find(|r| r["id"] == json!(d["delivery_id"]));
+            let row = row.unwrap();
+            assert_eq!(row["device_id"], json!(id));
+            assert_eq!(
+                [&row["kind"], &row["seat_id"], &row["label"]],
+                ["call", "test", "呼び出しの試し"]
+            );
+            assert_eq!(row["sent_ok"], json!(sent_ok));
+            assert_eq!((d["type"].as_str(), d.len()), ("test", 3));
+        }
+    }
+    // 端末の無いテナントでは DB に書かず、0 件で返す
+    let empty = tenant().await;
+    let uri = "/api/devices/test-fcm-all";
+    let got = post(&app, uri, Some(empty), None, json!({})).await;
+    assert_eq!((got.status, &got.json()["sent"]), (200, &json!(0)));
+    assert!(app.logs().is_empty());
+}
+
+/// 一覧の件数は種類ごと: 呼び出しが続いても警報は残る。並びは種類を混ぜて、送った時刻の新しい順
+#[tokio::test]
+async fn the_list_is_limited_per_kind() {
+    let t = tenant().await;
+    let fcm = Arc::new(FakeFcm::default());
+    let app = app_with(Some(fcm.clone()), None).await;
+    let id = phone(t, &tok("p-")).await;
+    // 古い順に 警報 2・呼び出し 3
+    for path in [
+        "seat-alarm-test",
+        "seat-alarm-test",
+        "test-fcm",
+        "test-fcm",
+        "test-fcm",
+    ] {
+        admin()
+            .await
+            .execute(
+                "UPDATE alc_api.seat_alarm_deliveries SET sent_at = sent_at - INTERVAL '1 hour' WHERE tenant_id = $1",
+                &[&t],
+            )
+            .await
+            .unwrap();
+        let uri = format!("/api/devices/{id}/{path}");
+        assert_eq!(post(&app, &uri, Some(t), None, json!({})).await.status, 200);
+    }
+    let all = deliveries(&app, t, "").await;
+    let kinds = |rows: &[Value]| -> Vec<String> {
+        rows.iter()
+            .map(|r| r["kind"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        kinds(&all),
+        ["call", "call", "call", "seat_alarm", "seat_alarm"]
+    );
+    let two = deliveries(&app, t, "?limit=2").await;
+    assert_eq!(
+        two,
+        [&all[0], &all[1], &all[3], &all[4]].map(Clone::clone),
+        "種類ごとに新しい 2 件"
+    );
+}
+
+/// 呼び出しの結果: 最初の 1 回だけ書く。警報の行・ほかの端末・ほかのテナントの行には書けない (404)
+#[tokio::test]
+async fn call_results() {
+    let (t, other) = (tenant().await, tenant().await);
+    let fcm = Arc::new(FakeFcm::default());
+    let app = app_with(Some(fcm.clone()), None).await;
+    let events = [
+        "answered",
+        "answered_elsewhere",
+        "rejected",
+        "missed",
+        "gone",
+    ];
+    let token = tok("p-");
+    let me = phone(t, &token).await;
+    let peer = phone(t, &tok("q-")).await;
+    let foreign = phone(other, &tok("f-")).await;
+    let test = |path: &str| {
+        let (app, fcm, token) = (&app, &fcm, &token);
+        let uri = format!("/api/devices/{me}/{path}");
+        async move {
+            post(app, &uri, Some(t), None, json!({})).await;
+            fcm.to(token).last().unwrap()["delivery_id"].clone()
+        }
+    };
+    let put = |tenant_id: Uuid, device_id: Uuid, id: &str, event: &str, elapsed_ms: i64| {
+        let app = &app;
+        let body = json!({
+            "delivery_id": id, "device_id": device_id, "event": event, "elapsed_ms": elapsed_ms,
+        });
+        async move {
+            let uri = "/api/devices/seat-alarm-receipt";
+            let got = call_with(app, "PUT", uri, Some(tenant_id), &[], Some(body)).await;
+            got.status
+        }
+    };
+    let row = |id: String| {
+        let app = &app;
+        async move {
+            let rows = deliveries(app, t, "").await;
+            rows.into_iter().find(|r| r["id"] == json!(id)).unwrap()
+        }
+    };
+
+    // 警報の行に結果は書けず、呼び出しの行に「止めた」は書けない
+    let alarm_id = test("seat-alarm-test").await;
+    let call_id = test("test-fcm").await;
+    let untouched = [row(alarm_id.clone()).await, row(call_id.clone()).await];
+    for event in events {
+        assert_eq!(put(t, me, &alarm_id, event, 0).await, 404, "{event}");
+        for (tenant_id, device_id) in [(t, peer), (other, me), (other, foreign)] {
+            assert_eq!(put(tenant_id, device_id, &call_id, event, 0).await, 404);
+        }
+    }
+    assert_eq!(put(t, me, &call_id, "stopped", 0).await, 404);
+    assert_eq!(
+        untouched,
+        [row(alarm_id).await, row(call_id).await],
+        "404 のときは何も書かない"
+    );
+
+    for event in events {
+        let id = test("test-fcm").await;
+        assert_eq!(put(t, me, &id, "received", 2_000).await, 204);
+        assert_eq!(put(t, me, &id, event, 1_000).await, 204);
+        // 二度目は 204 で、書き換えない
+        for again in events {
+            assert_eq!(put(t, me, &id, again, 0).await, 204);
+        }
+        let r = row(id).await;
+        assert_eq!(r["result"], event);
+        assert_eq!(r["received_at"], "2026-10-28T01:29:58Z");
+        assert_eq!(r["stopped_at"], "2026-10-28T01:29:59Z");
+    }
+    assert!(app.logs().is_empty());
+}
+
+/// 記録の行を作れなくても呼び出しは送る (`delivery_id`・`delivery_room_id` 無し)
+#[tokio::test]
+async fn calls_are_sent_even_if_the_record_fails() {
+    let t = tenant().await;
+    let fcm = Arc::new(FakeFcm::default());
+    let app = build_full(
+        support::client_as(support::READ_ONLY_ROLE).await,
+        None,
+        Some(fcm.clone() as SharedFcm),
+        Some(SECRET),
+    );
+    let token = tok("p-");
+    let id = phone(t, &token).await;
+    let body = json!({ "rooms": [{ "room_id": "r1", "tenant_id": t }], "new_room_id": "r1" });
+    let got = post(&app, NOTIFY_CALL, None, Some(SECRET), body).await;
+    assert_eq!(
+        (got.status, got.json()),
+        (200, json!({ "sent": 1, "skipped": 0, "errors": 0 }))
+    );
+    for uri in [
+        format!("/api/devices/{id}/test-fcm"),
+        "/api/devices/test-fcm-all".to_owned(),
+    ] {
+        assert_eq!(post(&app, &uri, Some(t), None, json!({})).await.status, 200);
+    }
+    let sent = fcm.to(&token);
+    assert_eq!(sent.len(), 3);
+    for d in sent {
+        assert!(!d.contains_key("delivery_id") && !d.contains_key("delivery_room_id"));
+    }
+    let failed = |l: &&String| l.starts_with("devices: seat alarm record failed: db (");
+    assert_eq!(app.logs().iter().filter(failed).count(), 3);
 }
 
 /// (uri, テナント, X-Internal-Secret, 本文, ログの段の名前)

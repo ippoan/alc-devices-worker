@@ -3,7 +3,8 @@
 //!
 //! 端末・内部の口 (rust では公開。テナントのヘッダーを要らない):
 //! - `POST /devices/fcm-notify-call` — 着信の通知 (着信を受ける設定の端末へ。`X-Internal-Secret` を照合)。body の `rooms` が在れば、
-//!   端末ごとに同じテナントの部屋だけを送る。無ければ `room_ids` を全テナントの端末へ (呼び手が `rooms` に替わるまでの間だけ)
+//!   端末ごとに同じテナントの部屋だけを送る。無ければ `room_ids` を全テナントの端末へ (呼び手が `rooms` に替わるまでの間だけ)。
+//!   `new_room_id` (いま端末が入った部屋) が在れば、その部屋と同じテナントの端末への送信だけを記録する ([`CallRecord`])
 //! - `POST /devices/fcm-dismiss-test` — 試験の通知を閉じる (端末のテナントのほかの端末へ。認証なし = rust と同じ)
 //! - `POST /devices/test-fcm-all-exclude` — 試験の送信 (全テナントの着信を受ける端末へ。`X-Internal-Secret` を照合)
 //! - `POST /devices/trigger-update-dev` — dev 端末の OTA (全テナントの dev 端末へ。`X-Internal-Secret` を照合)
@@ -26,7 +27,7 @@
 //! - 失敗の応答 (`error`) とログに FCM の応答の本文を載せない ([`crate::fcm`])。ログは固定の語と件数だけ (端末の ID を出さない)
 //! - 一覧の文に並びを足した (端末の ID の順。rust は並びを決めていなかった)
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alc_core_wasm::TenantId;
 use alc_worker_db::{PgClient, TxOutput};
@@ -42,7 +43,7 @@ use tokio_postgres::Error;
 use uuid::Uuid;
 
 use crate::fcm::{Data, FcmError, FcmSend};
-use crate::seat_alarm_deliveries::{self, NewDelivery};
+use crate::seat_alarm_deliveries::{self, NewDelivery, KIND_CALL, KIND_SEAT_ALARM};
 use crate::AppState;
 
 pub mod sql {
@@ -372,6 +373,9 @@ pub struct FcmNotifyCallBody {
     /// 部屋とそのテナント。在れば `room_ids` は見ない
     #[serde(default)]
     pub rooms: Option<Vec<CallRoom>>,
+    /// いま端末が入った部屋 (`rooms` の中の 1 つ)。在れば、その部屋の呼び出しとして記録する
+    #[serde(default)]
+    pub new_room_id: Option<String>,
     #[serde(default)]
     pub exclude_device_ids: Vec<String>,
 }
@@ -492,20 +496,34 @@ pub fn public_router() -> Router<AppState> {
         .route("/devices/seat-alarm-notify", post(seat_alarm_notify))
 }
 
-/// 着信の通知の対象の端末と、その端末に送る部屋 (`room_ids` の JSON)。
-/// `rooms` が在れば、端末のテナントの部屋だけ。部屋の無いテナントの端末は入らない
+/// 着信の通知の対象
+struct CallTarget {
+    device: FcmDevice,
+    /// 端末のテナント (`rooms` を渡さない呼び手では分からないので None)
+    tenant_id: Option<Uuid>,
+    /// その端末に送る部屋 (`room_ids` の JSON)
+    room_ids: String,
+}
+
+/// 着信の通知の対象の端末。`rooms` が在れば、送るのは端末のテナントの部屋だけで、部屋の無いテナントの端末は入らない
 async fn call_targets(
     pg: &mut PgClient,
     room_ids: Vec<String>,
     rooms: Option<Vec<CallRoom>>,
-) -> Result<Vec<(FcmDevice, String)>, Error> {
+) -> Result<Vec<CallTarget>, Error> {
     let Some(rooms) = rooms else {
         if room_ids.is_empty() {
             return Ok(Vec::new());
         }
         let ids = Value::from(room_ids).to_string();
-        let devices = list_fcm_devices(pg).await?;
-        return Ok(devices.into_iter().map(|d| (d, ids.clone())).collect());
+        let devices = list_fcm_devices(pg).await?.into_iter();
+        return Ok(devices
+            .map(|device| CallTarget {
+                device,
+                tenant_id: None,
+                room_ids: ids.clone(),
+            })
+            .collect());
     };
     let mut by_tenant: BTreeMap<Uuid, Vec<String>> = BTreeMap::new();
     for room in rooms {
@@ -517,10 +535,75 @@ async fn call_targets(
     let mut targets = Vec::new();
     for (tenant_id, ids) in by_tenant {
         let ids = Value::from(ids).to_string();
-        let devices = tenant_call_devices(pg, tenant_id).await?;
-        targets.extend(devices.into_iter().map(|d| (d, ids.clone())));
+        let devices = tenant_call_devices(pg, tenant_id).await?.into_iter();
+        targets.extend(devices.map(|device| CallTarget {
+            device,
+            tenant_id: Some(tenant_id),
+            room_ids: ids.clone(),
+        }));
     }
     Ok(targets)
+}
+
+const CALL_LABEL: &str = "IT点呼の呼び出し";
+const CALL_TEST_LABEL: &str = "呼び出しの試し";
+
+/// 呼び出しの記録。送る前に端末の分の行をまとめて作り、送り終えてから結果をまとめて書く (鳴り始めを遅らせない)。
+/// 記録に失敗した端末には `delivery_id` を付けないだけで、送信は続ける
+struct CallRecord {
+    tenant_id: Uuid,
+    /// 端末 → 行の id
+    ids: HashMap<Uuid, Uuid>,
+    sent: Vec<(Uuid, bool)>,
+}
+
+impl CallRecord {
+    async fn begin(
+        state: &AppState,
+        tenant_id: Uuid,
+        device_ids: Vec<Uuid>,
+        seat_id: &str,
+        label: &str,
+    ) -> Self {
+        let now = (state.clock)();
+        let new = NewDelivery {
+            kind: KIND_CALL,
+            seat_id: seat_id.to_owned(),
+            label: Some(label.to_owned()),
+            action: "start",
+            at: now,
+            sent_at: now,
+        };
+        Self {
+            tenant_id,
+            ids: seat_alarm_deliveries::begin(state, tenant_id, device_ids, new).await,
+            sent: Vec::new(),
+        }
+    }
+
+    /// 「試す」の記録
+    async fn begin_test(state: &AppState, tenant_id: Uuid, device_ids: Vec<Uuid>) -> Self {
+        Self::begin(state, tenant_id, device_ids, "test", CALL_TEST_LABEL).await
+    }
+
+    /// その端末の行が在れば `delivery_id` を付ける。付けたかを返す
+    fn tag(&self, device_id: Uuid, d: &mut Data) -> bool {
+        let Some(id) = self.ids.get(&device_id) else {
+            return false;
+        };
+        d.insert("delivery_id".to_owned(), id.to_string());
+        true
+    }
+
+    fn sent(&mut self, device_id: Uuid, ok: bool) {
+        if let Some(id) = self.ids.get(&device_id) {
+            self.sent.push((*id, ok));
+        }
+    }
+
+    async fn finish(self, state: &AppState) {
+        seat_alarm_deliveries::finish(state, self.tenant_id, self.sent).await;
+    }
 }
 
 async fn fcm_notify_call(
@@ -535,6 +618,12 @@ async fn fcm_notify_call(
         skipped: 0,
         errors: 0,
     };
+    // 記録するのは、`rooms` の中に在る部屋だけ (テナントもそこから取る。呼び手が別に言うテナントは無い)
+    let new_room = body.new_room_id.and_then(|id| {
+        let mut rooms = body.rooms.iter().flatten();
+        let tenant_id = rooms.find(|r| r.room_id == id)?.tenant_id;
+        Some((id, tenant_id))
+    });
     let targets = {
         let mut pg = state.pg.lock().await;
         call_targets(&mut pg, body.room_ids, body.rooms)
@@ -542,20 +631,44 @@ async fn fcm_notify_call(
             .map_err(|e| state.db_fail("fcm notify call", &e))?
     };
     let exclude: HashSet<&str> = body.exclude_device_ids.iter().map(String::as_str).collect();
-    for (device, room_ids) in &targets {
-        let now = (state.clock)();
-        if exclude.contains(device.id.to_string().as_str())
-            || !should_notify(device.call_enabled, device.call_schedule.as_ref(), now)
-        {
-            resp.skipped += 1;
-            continue;
+    let now = (state.clock)();
+    let (targets, skipped): (Vec<_>, Vec<_>) = targets.into_iter().partition(|t| {
+        !exclude.contains(t.device.id.to_string().as_str())
+            && should_notify(t.device.call_enabled, t.device.call_schedule.as_ref(), now)
+    });
+    resp.skipped = skipped.len();
+    let mut record = match &new_room {
+        Some((room_id, tenant_id)) => {
+            let same_tenant = targets.iter().filter(|t| t.tenant_id == Some(*tenant_id));
+            let ids = same_tenant.map(|t| t.device.id).collect();
+            Some((
+                room_id,
+                CallRecord::begin(&state, *tenant_id, ids, room_id, CALL_LABEL).await,
+            ))
         }
-        let mut d = data("incoming_call", Some(now));
-        d.insert("room_ids".to_owned(), room_ids.clone());
-        match fcm.send(&device.fcm_token, d).await {
-            Ok(()) => resp.sent += 1,
-            Err(_) => resp.errors += 1,
+        None => None,
+    };
+    for target in &targets {
+        let device = &target.device;
+        let mut d = data("incoming_call", Some((state.clock)()));
+        d.insert("room_ids".to_owned(), target.room_ids.clone());
+        if let Some((room_id, record)) = &record {
+            if record.tag(device.id, &mut d) {
+                d.insert("delivery_room_id".to_owned(), (*room_id).clone());
+            }
         }
+        let ok = fcm.send(&device.fcm_token, d).await.is_ok();
+        if ok {
+            resp.sent += 1;
+        } else {
+            resp.errors += 1;
+        }
+        if let Some((_, record)) = &mut record {
+            record.sent(device.id, ok);
+        }
+    }
+    if let Some((_, record)) = record {
+        record.finish(&state).await;
     }
     (state.log)(&format!(
         "devices: fcm notify call sent={} skipped={} errors={}",
@@ -654,8 +767,13 @@ async fn test_fcm(
     Path(id): Path<Uuid>,
 ) -> Result<Json<TestFcmResponse>, StatusCode> {
     let (fcm, token) = test_target(&state, tenant_id, id, "test fcm").await?;
-    let d = data("test", Some((state.clock)()));
-    Ok(Json(fcm.send(&token, d).await.into()))
+    let mut record = CallRecord::begin_test(&state, tenant_id, vec![id]).await;
+    let mut d = data("test", Some((state.clock)()));
+    record.tag(id, &mut d);
+    let result = fcm.send(&token, d).await;
+    record.sent(id, result.is_ok());
+    record.finish(&state).await;
+    Ok(Json(result.into()))
 }
 
 /// 端末ごとに送って結果を返す (`test-fcm-all`・OTA で共有)
@@ -693,10 +811,16 @@ async fn test_fcm_all(
     };
     let (mut sent, mut errors) = (0usize, 0usize);
     let mut results = Vec::new();
+    let ids = rows.iter().map(|d| d.id).collect();
+    let mut record = CallRecord::begin_test(&state, tenant_id, ids).await;
     for device in &rows {
-        let d = data("test", Some((state.clock)()));
-        results.push(send_each(fcm, device, d, &mut sent, &mut errors).await);
+        let mut d = data("test", Some((state.clock)()));
+        record.tag(device.id, &mut d);
+        let result = send_each(fcm, device, d, &mut sent, &mut errors).await;
+        record.sent(device.id, result.success);
+        results.push(result);
     }
+    record.finish(&state).await;
     Ok(Json(TestFcmAllResponse {
         sent,
         skipped: 0,
@@ -860,14 +984,15 @@ impl SeatAlarm {
         token: &str,
     ) -> Result<(), FcmError> {
         let new = NewDelivery {
-            device_id,
+            kind: KIND_SEAT_ALARM,
             seat_id: self.seat_id.clone(),
             label: self.label.clone(),
             action: self.action,
             at: self.at,
             sent_at: (state.clock)(),
         };
-        let delivery_id = seat_alarm_deliveries::begin(state, tenant_id, new).await;
+        let ids = seat_alarm_deliveries::begin(state, tenant_id, vec![device_id], new).await;
+        let delivery_id = ids.get(&device_id).copied();
         let d = self.data(delivery_id);
         let ttl = Some(self.ttl_secs);
         let mut result = fcm.send_with_ttl(token, d.clone(), ttl).await;
@@ -875,7 +1000,7 @@ impl SeatAlarm {
             result = fcm.send_with_ttl(token, d, ttl).await;
         }
         if let Some(id) = delivery_id {
-            seat_alarm_deliveries::finish(state, tenant_id, id, result.is_ok()).await;
+            seat_alarm_deliveries::finish(state, tenant_id, vec![(id, result.is_ok())]).await;
         }
         result
     }
