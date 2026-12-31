@@ -4,7 +4,8 @@
 //! 端末・内部の口 (rust では公開。テナントのヘッダーを要らない):
 //! - `POST /devices/fcm-notify-call` — 着信の通知 (着信を受ける設定の端末へ。`X-Internal-Secret` を照合)。body の `rooms` が在れば、
 //!   端末ごとに同じテナントの部屋だけを送る。無ければ `room_ids` を全テナントの端末へ (呼び手が `rooms` に替わるまでの間だけ)。
-//!   `new_room_id` (いま端末が入った部屋) が在れば、その部屋と同じテナントの端末への送信だけを記録する ([`CallRecord`])
+//!   `new_room_id` (いま端末が入った部屋) が在れば、その部屋と同じテナントの端末への送信だけを記録し ([`CallRecord`])、呼んでいる乗務員
+//!   (`caller` = 「営業所 氏名」) を添える
 //! - `POST /devices/fcm-dismiss-test` — 試験の通知を閉じる (端末のテナントのほかの端末へ。認証なし = rust と同じ)
 //! - `POST /devices/test-fcm-all-exclude` — 試験の送信 (全テナントの着信を受ける端末へ。`X-Internal-Secret` を照合)
 //! - `POST /devices/trigger-update-dev` — dev 端末の OTA (全テナントの dev 端末へ。`X-Internal-Secret` を照合)
@@ -554,6 +555,8 @@ struct CallRecord {
     tenant_id: Uuid,
     /// 端末 → 行の id
     ids: HashMap<Uuid, Uuid>,
+    /// 呼んでいる乗務員 (「営業所 氏名」)。引けなければ None
+    caller: Option<String>,
     sent: Vec<(Uuid, bool)>,
 }
 
@@ -564,6 +567,7 @@ impl CallRecord {
         device_ids: Vec<Uuid>,
         seat_id: &str,
         label: &str,
+        session_id: Option<Uuid>,
     ) -> Self {
         let now = (state.clock)();
         let new = NewDelivery {
@@ -573,17 +577,20 @@ impl CallRecord {
             action: "start",
             at: now,
             sent_at: now,
+            session_id,
         };
+        let begun = seat_alarm_deliveries::begin(state, tenant_id, device_ids, new).await;
         Self {
             tenant_id,
-            ids: seat_alarm_deliveries::begin(state, tenant_id, device_ids, new).await,
+            ids: begun.ids,
+            caller: begun.caller,
             sent: Vec::new(),
         }
     }
 
     /// 「試す」の記録
     async fn begin_test(state: &AppState, tenant_id: Uuid, device_ids: Vec<Uuid>) -> Self {
-        Self::begin(state, tenant_id, device_ids, "test", CALL_TEST_LABEL).await
+        Self::begin(state, tenant_id, device_ids, "test", CALL_TEST_LABEL, None).await
     }
 
     /// その端末の行が在れば `delivery_id` を付ける。付けたかを返す
@@ -604,6 +611,12 @@ impl CallRecord {
     async fn finish(self, state: &AppState) {
         seat_alarm_deliveries::finish(state, self.tenant_id, self.sent).await;
     }
+}
+
+/// 部屋の点呼の id。IT点呼の部屋は `it-<点呼の id>`、遠隔点呼の部屋は点呼の id そのまま。どちらでもなければ None
+fn room_session_id(room_id: &str) -> Option<Uuid> {
+    let id = room_id.strip_prefix("it-").unwrap_or(room_id);
+    id.parse().ok()
 }
 
 async fn fcm_notify_call(
@@ -643,7 +656,15 @@ async fn fcm_notify_call(
             let ids = same_tenant.map(|t| t.device.id).collect();
             Some((
                 room_id,
-                CallRecord::begin(&state, *tenant_id, ids, room_id, CALL_LABEL).await,
+                CallRecord::begin(
+                    &state,
+                    *tenant_id,
+                    ids,
+                    room_id,
+                    CALL_LABEL,
+                    room_session_id(room_id),
+                )
+                .await,
             ))
         }
         None => None,
@@ -655,6 +676,9 @@ async fn fcm_notify_call(
         if let Some((room_id, record)) = &record {
             if record.tag(device.id, &mut d) {
                 d.insert("delivery_room_id".to_owned(), (*room_id).clone());
+                if let Some(caller) = &record.caller {
+                    d.insert("caller".to_owned(), caller.clone());
+                }
             }
         }
         let ok = fcm.send(&device.fcm_token, d).await.is_ok();
@@ -990,9 +1014,10 @@ impl SeatAlarm {
             action: self.action,
             at: self.at,
             sent_at: (state.clock)(),
+            session_id: None,
         };
-        let ids = seat_alarm_deliveries::begin(state, tenant_id, vec![device_id], new).await;
-        let delivery_id = ids.get(&device_id).copied();
+        let begun = seat_alarm_deliveries::begin(state, tenant_id, vec![device_id], new).await;
+        let delivery_id = begun.ids.get(&device_id).copied();
         let d = self.data(delivery_id);
         let ttl = Some(self.ttl_secs);
         let mut result = fcm.send_with_ttl(token, d.clone(), ttl).await;
