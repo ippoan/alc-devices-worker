@@ -28,14 +28,19 @@ use uuid::Uuid;
 use crate::AppState;
 
 pub mod sql {
-    /// 送る直前に、端末ごとに作る行 → (device_id, id)。時刻は unix ms。
-    /// $1 tenant_id / $2 端末の ID の配列 / $3 kind / $4 seat_id / $5 label / $6 action / $7 at / $8 sent_at
-    pub const BEGIN: &str = "INSERT INTO alc_api.seat_alarm_deliveries \
+    /// 送る直前に、端末ごとに作る行 → (device_id, id, 乗務員の氏名, 点呼の場所)。時刻は unix ms。氏名と場所は、同じテナントの点呼
+    /// $9 のもの (無ければ NULL)。DB の往復を増やさないよう 1 文で引く。
+    /// $1 tenant_id / $2 端末の ID の配列 / $3 kind / $4 seat_id / $5 label / $6 action / $7 at / $8 sent_at /
+    /// $9 点呼の id (呼び出しでなければ NULL)
+    pub const BEGIN: &str = "WITH d AS (INSERT INTO alc_api.seat_alarm_deliveries \
          (tenant_id, device_id, kind, seat_id, label, action, at, sent_at) \
          SELECT $1, d, $3, $4, $5, $6, 'epoch'::timestamptz + $7 * INTERVAL '1 millisecond', \
                 'epoch'::timestamptz + $8 * INTERVAL '1 millisecond' \
            FROM unnest($2) d \
-         RETURNING device_id, id";
+         RETURNING device_id, id) \
+         SELECT d.device_id, d.id, e.name, s.location FROM d \
+           LEFT JOIN alc_api.tenko_sessions s ON s.tenant_id = $1 AND s.id = $9 \
+           LEFT JOIN alc_api.employees e ON e.tenant_id = s.tenant_id AND e.id = s.employee_id";
 
     /// FCM が受け付けたか。$1 tenant_id / $2 送った id の配列 / $3 そのうち受け付けた id の配列
     pub const FINISH: &str = "UPDATE alc_api.seat_alarm_deliveries SET sent_ok = (id = ANY($3)) \
@@ -85,6 +90,36 @@ pub struct NewDelivery {
     pub action: &'static str,
     pub at: i64,
     pub sent_at: i64,
+    /// 呼び出しの点呼の id (氏名を引くためだけに使い、記録には書かない)
+    pub session_id: Option<Uuid>,
+}
+
+/// 作った行。氏名を持つので `Debug` を付けない (ログに出さない)
+#[derive(Default)]
+pub(crate) struct Begun {
+    /// 端末 → 行の id
+    pub ids: HashMap<Uuid, Uuid>,
+    /// 呼んでいる乗務員 ([`caller_text`])
+    pub caller: Option<String>,
+}
+
+impl TxOutput for Begun {}
+
+/// 呼んでいる乗務員の文「営業所 氏名」。氏名が無ければ None、営業所が無ければ氏名だけ。
+///
+/// `location` は「名称 (所在地)」を「、」でつないだ値で、同じ営業所が並ぶことがある (alc-app の `uniqueTenkoLocation`)。
+/// 先頭の 1 か所だけを、所在地を落として使う
+fn caller_text(name: Option<&str>, location: Option<&str>) -> Option<String> {
+    let name = name.map(str::trim).filter(|n| !n.is_empty())?;
+    let office = location
+        .unwrap_or_default()
+        .split('、')
+        .map(|o| o.split(" (").next().unwrap_or_default().trim())
+        .find(|o| !o.is_empty());
+    Some(match office {
+        Some(office) => format!("{office} {name}"),
+        None => name.to_owned(),
+    })
 }
 
 /// 一覧の 1 行
@@ -115,10 +150,10 @@ async fn insert(
     tenant_id: Uuid,
     device_ids: Vec<Uuid>,
     new: NewDelivery,
-) -> Result<Vec<(Uuid, Uuid)>, Error> {
+) -> Result<Begun, Error> {
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
-            let p: [(&(dyn ToSql + Sync), Type); 8] = [
+            let p: [(&(dyn ToSql + Sync), Type); 9] = [
                 (&tenant_id, Type::UUID),
                 (&device_ids, Type::UUID_ARRAY),
                 (&new.kind, Type::TEXT),
@@ -127,9 +162,13 @@ async fn insert(
                 (&new.action, Type::TEXT),
                 (&new.at, Type::INT8),
                 (&new.sent_at, Type::INT8),
+                (&new.session_id, Type::UUID),
             ];
             let rows = tx.query_typed(sql::BEGIN, &p).await?;
-            Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+            // 氏名と場所はどの行も同じ
+            let caller = rows.first().and_then(|r| caller_text(r.get(2), r.get(3)));
+            let ids = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+            Ok(Begun { ids, caller })
         })
     })
     .await
@@ -230,23 +269,20 @@ fn recorded<T>(state: &AppState, result: Result<T, Error>) -> Option<T> {
         .ok()
 }
 
-/// 送る直前の行を端末ごとに作り、端末 → 行の id を返す (送る相手が無ければ DB に触らない)。
-/// 作れなければ空 (`delivery_id` 無しで送る)
+/// 送る直前の行を端末ごとに作り、行の id と呼んでいる乗務員を返す (送る相手が無ければ DB に触らない)。
+/// 作れなければ空 (`delivery_id`・`caller` 無しで送る)
 pub(crate) async fn begin(
     state: &AppState,
     tenant_id: Uuid,
     device_ids: Vec<Uuid>,
     new: NewDelivery,
-) -> HashMap<Uuid, Uuid> {
+) -> Begun {
     if device_ids.is_empty() {
-        return HashMap::new();
+        return Begun::default();
     }
     let mut pg = state.pg.lock().await;
     let rows = insert(&mut pg, tenant_id, device_ids, new).await;
-    recorded(state, rows)
-        .unwrap_or_default()
-        .into_iter()
-        .collect()
+    recorded(state, rows).unwrap_or_default()
 }
 
 /// 送った行 (`(行の id, FCM が受け付けたか)`) の結果を書く

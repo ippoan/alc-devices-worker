@@ -37,7 +37,7 @@ FCM で端末に送る口 (W6b-c、`crates/devices/src/notify.rs`):
 
 | 口 | method | 中身 |
 |---|---|---|
-| `/api/devices/fcm-notify-call` | POST | 着信の通知 (`X-Internal-Secret`) |
+| `/api/devices/fcm-notify-call` | POST | 着信の通知 (`X-Internal-Secret`)。`new_room_id` の部屋と同じテナントの端末には、呼んでいる乗務員 `caller` (「営業所 氏名」) を添える |
 | `/api/devices/fcm-dismiss-test` | POST | 試験の通知を閉じる (端末のテナントのほかの端末へ) |
 | `/api/devices/test-fcm-all-exclude` | POST | 試験の送信 (`X-Internal-Secret`) |
 | `/api/devices/trigger-update-dev` | POST | dev 端末の OTA (`X-Internal-Secret`) |

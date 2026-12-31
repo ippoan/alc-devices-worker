@@ -1413,6 +1413,105 @@ async fn calls_are_recorded_only_for_the_tenant_of_the_new_room() {
     support::assert_logs_clean(&app, &[ok.clone(), ok_id.to_string(), a.to_string()]);
 }
 
+/// 点呼を 1 件作る (superuser で)
+async fn session(tenant_id: Uuid, employee: Uuid, location: Option<&str>) -> Uuid {
+    admin()
+        .await
+        .query_one(
+            "INSERT INTO alc_api.tenko_sessions (tenant_id, employee_id, tenko_type, responsible_manager_name, location) \
+             VALUES ($1, $2, 'pre_operation', '', $3) RETURNING id",
+            &[&tenant_id, &employee, &location],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// 呼んでいる乗務員 (`caller`) は、`new_room_id` の部屋の点呼から引き、同じテナントの端末にだけ添える
+#[tokio::test]
+async fn calls_carry_the_caller() {
+    let (a, b) = (tenant().await, tenant().await);
+    let fcm = Arc::new(FakeFcm::default());
+    let app = app_with(Some(fcm.clone()), Some(SECRET)).await;
+    let (first, second, other) = (tok("a1-"), tok("a2-"), tok("b-"));
+    for (t, token) in [(a, &first), (a, &second), (b, &other)] {
+        phone(t, token).await;
+    }
+    let name = "試験 太郎";
+    let taro = support::employee(a, name).await;
+    let blank = support::employee(a, " ").await;
+    let foreign = support::employee(b, "別会社 花子").await;
+    let twice = "本社営業所 (長崎)、本社営業所 (長崎)";
+    let kushiro = session(a, taro, Some("釧路営業所 (釧路)")).await;
+    let dev = session(a, taro, None).await;
+    let mark_dev = "UPDATE alc_api.tenko_sessions SET is_dev = true WHERE id = $1";
+    admin().await.execute(mark_dev, &[&dev]).await.unwrap();
+    let cases = [
+        // IT点呼と遠隔点呼の部屋
+        (format!("it-{kushiro}"), Some("釧路営業所 試験 太郎")),
+        (kushiro.to_string(), Some("釧路営業所 試験 太郎")),
+        // 同じ営業所の重なり・複数の営業所・所在地なし
+        (
+            session(a, taro, Some(twice)).await.to_string(),
+            Some("本社営業所 試験 太郎"),
+        ),
+        (
+            session(a, taro, Some("、大阪営業所、北九州営業所 (北九州)"))
+                .await
+                .to_string(),
+            Some("大阪営業所 試験 太郎"),
+        ),
+        // 営業所が無ければ氏名だけ、氏名が無ければ付けない
+        (session(a, taro, None).await.to_string(), Some(name)),
+        (session(a, taro, Some(" ")).await.to_string(), Some(name)),
+        (
+            session(a, blank, Some("釧路営業所")).await.to_string(),
+            None,
+        ),
+        // 別のテナントの点呼・開発用の端末の点呼・無い点呼・点呼の id でない部屋
+        (
+            session(b, foreign, Some("別営業所")).await.to_string(),
+            None,
+        ),
+        (dev.to_string(), None),
+        (Uuid::new_v4().to_string(), None),
+        ("it-".to_owned(), None),
+        ("room-1".to_owned(), None),
+    ];
+    for (room, caller) in &cases {
+        let body = json!({
+            "rooms": [{ "room_id": room, "tenant_id": a }, { "room_id": "b1", "tenant_id": b }],
+            "new_room_id": room,
+        });
+        let got = post(&app, NOTIFY_CALL, None, Some(SECRET), body).await;
+        assert_eq!(
+            (got.status, got.json()),
+            (200, json!({ "sent": 3, "skipped": 0, "errors": 0 }))
+        );
+        for token in [&first, &second] {
+            let sent = fcm.to(token);
+            let d = sent.last().unwrap();
+            assert_eq!(d.get("caller").map(String::as_str), *caller, "{room}");
+            assert_eq!(&d["delivery_room_id"], room);
+            assert!(d.contains_key("delivery_id"));
+        }
+    }
+    // `new_room_id` の無い送信と、別のテナントの端末には付けない
+    let body = json!({ "rooms": [{ "room_id": kushiro.to_string(), "tenant_id": a }] });
+    let got = post(&app, NOTIFY_CALL, None, Some(SECRET), body).await;
+    assert_eq!(got.status, 200);
+    assert!(!fcm.to(&first).last().unwrap().contains_key("caller"));
+    let to_other = fcm.to(&other);
+    assert_eq!(to_other.len(), cases.len());
+    assert!(to_other.iter().all(|d| d.len() == 3));
+
+    // 氏名は記録にもログにも出ない
+    let rows = deliveries(&app, a, "?limit=200").await;
+    assert_eq!(rows.len(), cases.len() * 2);
+    assert!(!Value::from(rows).to_string().contains(name));
+    support::assert_logs_clean(&app, &[name.to_owned(), "釧路".to_owned()]);
+}
+
 /// 「試す」(1 台・テナントの全端末) も、呼び出しとして残る
 #[tokio::test]
 async fn test_calls_are_recorded() {
@@ -1599,7 +1698,9 @@ async fn calls_are_sent_even_if_the_record_fails() {
     let sent = fcm.to(&token);
     assert_eq!(sent.len(), 3);
     for d in sent {
-        assert!(!d.contains_key("delivery_id") && !d.contains_key("delivery_room_id"));
+        for key in ["delivery_id", "delivery_room_id", "caller"] {
+            assert!(!d.contains_key(key));
+        }
     }
     let failed = |l: &&String| l.starts_with("devices: seat alarm record failed: db (");
     assert_eq!(app.logs().iter().filter(failed).count(), 3);
